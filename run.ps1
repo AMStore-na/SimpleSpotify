@@ -1820,6 +1820,7 @@ if (-not $defender_exclusions_off) {
         Write-Host
     }
 }
+}
 
 function Kill-Spotify {
     param (
