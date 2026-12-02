@@ -21,13 +21,13 @@
                 "fr": "1.1.59",
                 "to": ""
             },
-            "match": "adsEnabled:!0",
-            "replace": "adsEnabled:!1"
+            "match": "\\b(adsEnabled[:=])!0",
+            "replace": "$1!1"
         },
         "playlistsponsor": {
             "version": {
                 "fr": "1.1.59",
-                "to": ""
+                "to": "1.2.77"
             },
             "match": "allSponsorships",
             "replace": ""
@@ -111,7 +111,7 @@
                 "native_description": "Enable music leavebehinds on eligible playlists for desktop",
                 "version": {
                     "fr": "1.2.10",
-                    "to": ""
+                    "to": "1.2.93"
                 }
             },
             "HptoLocationRefactor": {
@@ -665,7 +665,7 @@
                 "native_description": "Enables the new suite of interfaces for Sponsored Playlists V2",
                 "version": {
                     "fr": "1.2.66",
-                    "to": ""
+                    "to": "1.3.10"
                 }
             },
             "SponsoredPlaylistV2ScrollCard": {
@@ -674,7 +674,7 @@
                 "native_description": "Enables the music NPV scroll card rendering during a sponsored playlist playback",
                 "version": {
                     "fr": "1.2.66",
-                    "to": ""
+                    "to": "1.3.10"
                 }
             },
             "EmbeddedAdsCarousel": {
@@ -866,7 +866,7 @@
                 "description": "Enables horizontal video layout for sponsored playlist headers on desktop",
                 "version": {
                     "fr": "1.2.95",
-                    "to": ""
+                    "to": "1.3.11"
                 }
             },
             "AdsSurfaceStateForAdOrchestration": {
@@ -874,7 +874,7 @@
                 "description": "Use ads-owned NPV and cinema surface state for ad orchestration",
                 "version": {
                     "fr": "1.2.96",
-                    "to": ""
+                    "to": "1.3.1"
                 }
             },
             "HptoHarmonyVideoPlayer": {
@@ -898,7 +898,7 @@
                 "description": "Fire terminated events for non-complete video ad endings on desktop",
                 "version": {
                     "fr": "1.2.98",
-                    "to": ""
+                    "to": "1.3.3"
                 }
             },
             "SponsoredPlaylistCacheAlignedRefresh": {
@@ -914,6 +914,31 @@
                 "description": "Show remaining ad-break time countdown in NPV and cinema-mode ad headers",
                 "version": {
                     "fr": "1.2.99",
+                    "to": ""
+                }
+            },
+            "FocusStateAwareHptoFetch": {
+                "name": "enableFocusStateAwareHptoFetch",
+                "description": "Disable background HPTO fetch diagnostics",
+                "native_description": "Enable focus state guard when fetching HPTO ad",
+                "version": {
+                    "fr": "1.3.3",
+                    "to": ""
+                }
+            },
+            "SponsoredBy": {
+                "name": "enableSponsoredBy",
+                "description": "Shows the sponsor name in the podcast creator sponsorship tagline",
+                "version": {
+                    "fr": "1.3.8",
+                    "to": ""
+                }
+            },
+            "ClearStreamSlotOnSponsoredContextMismatch": {
+                "name": "clearStreamSlotOnSponsoredContextMismatch",
+                "native_description": "Clears available STREAM ads with the wrong product or advertiser inside sponsored contexts",
+                "version": {
+                    "fr": "1.3.9",
                     "to": ""
                 }
             }
@@ -1294,7 +1319,7 @@
                 "native_description": "Enable list / compact mode in entity pages",
                 "version": {
                     "fr": "1.2.24",
-                    "to": ""
+                    "to": "1.2.99"
                 }
             },
             "UserTopContent": {
@@ -1915,7 +1940,7 @@
                 "native_description": "Enable tiltable 3D parallax effect on artwork (Cinema Mode and Cover Art Modal)",
                 "version": {
                     "fr": "1.2.76",
-                    "to": ""
+                    "to": "1.3.10"
                 }
             },
             "ExclusiveModeSetting": {
@@ -1990,7 +2015,7 @@
                 "native_description": "Enable BPM and key columns in playlist recommendations",
                 "version": {
                     "fr": "1.2.82",
-                     "to": "1.2.94"
+                    "to": "1.2.94"
                 }
             },
             "ShareActionBarButton": {
@@ -2094,7 +2119,7 @@
                 "native_description": "Enables the Canvas context menu toggle",
                 "version": {
                     "fr": "1.2.96",
-                    "to": ""
+                    "to": "1.3.1"
                 }
             },
             "MusicVideos": {
@@ -2110,6 +2135,62 @@
                 "native_description": "Enable video previews on hover in video shelf cards",
                 "version": {
                     "fr": "1.2.96",
+                    "to": ""
+                }
+            },
+            "PiPMiniPlayerPositionRestore": {
+                "name": "enablePiPMiniPlayerPositionRestore",
+                "native_description": "Enable restoring saved position and size when opening the PiP miniplayer",
+                "version": {
+                    "fr": "1.3.2",
+                    "to": ""
+                }
+            },
+            "AiPersonaBadge": {
+                "name": "enableAiPersonaBadge",
+                "native_description": "Enable AI Persona badge on artist pages, search and NPV",
+                "version": {
+                    "fr": "1.3.5",
+                    "to": ""
+                }
+            },
+            "AiPersonaBadgeInTrackRows": {
+                "name": "enableAiPersonaBadgeInTrackRows",
+                "native_description": "Enable AI Persona badge in playlist track rows",
+                "version": {
+                    "fr": "1.3.5",
+                    "to": ""
+                }
+            },
+            "PlaylistToolbarOnUserPlaylists": {
+                "name": "enablePlaylistToolbarOnUserPlaylists",
+                "native_description": "Enables threshold-based playlist toolbar composition on user playlists",
+                "version": {
+                    "fr": "1.3.4",
+                    "to": ""
+                }
+            },
+            "PlaylistToolbarEverywhere": {
+                "name": "enablePlaylistToolbarEverywhere",
+                "native_description": "Enable Playlist Toolbar Everywhere",
+                "version": {
+                    "fr": "1.3.9",
+                    "to": "1.3.9"
+                }
+            },
+            "PlaylistToolbarOnSpotifySets": {
+                "name": "enablePlaylistToolbarOnSpotifySets",
+                "native_description": "Move Spotify-made playlist controls into the playlist toolbar",
+                "version": {
+                    "fr": "1.3.10",
+                    "to": ""
+                }
+            },
+            "VideoSearch": {
+                "name": "enableVideoSearch",
+                "native_description": "Whether the Video category is available in search. Also requires music videos to be enabled for the user",
+                "version": {
+                    "fr": "1.3.12",
                     "to": ""
                 }
             }
@@ -2282,7 +2363,7 @@
                 "value": "REDUCED_VISIBILITY",
                 "version": {
                     "fr": "1.2.66",
-                    "to": ""
+                    "to": "1.3.10"
                 }
             },
             "SkipNextTooltip": {
@@ -2332,7 +2413,7 @@
                     "fr": "1.1.59",
                     "to": ""
                 },
-                "add": "(?<=desktop-update\/.)7(\/update)",
+                "add": "desktop-update\/.7\/update",
                 "match": "(?<=desktop-update\/.)2(\/update)",
                 "replace": "7/update"
             },
@@ -2359,7 +2440,7 @@
                     "fr": "1.2.55",
                     "to": "1.2.93"
                 },
-                "add": "}(?=payload=)",
+                "add": "}payload=",
                 "match": "\\?(?=payload=)",
                 "replace": "}"
             },
@@ -2611,7 +2692,7 @@
             "replace": "false$1"
         },
         "byaimods": {
-            "add": "// Patched by Aimods"
+            "add": "// Fixato da AIMODS"
         },
         "disablesentry": {
             "version": {
@@ -2714,28 +2795,28 @@
                 "fr": "1.2.36",
                 "to": ""
             },
-            "add": " .LVMjmN2CaPruPAo62RAY, .Wn4fEKCJ6jYPfG2Y0ABn, .Y3Kd8WKnE3ZW9lzgA8nN, .C_T1Uoz7Fws_AFDl { display: none !important }"
+            "add": " .LVMjmN2CaPruPAo62RAY, .Wn4fEKCJ6jYPfG2Y0ABn, .Y3Kd8WKnE3ZW9lzgA8nN, .C_T1Uoz7Fws_AFDl, .WvvVZFf5X3INPzFLFyXQ, .NTX5QnnAPQ3vbP3jyNlk, .S2e77KLs4Na3yTiaIZgI, .Yt3NCcQ9MNQ6msx88cPe { display: none !important }"
         },
         "downloadquality": {
             "version": {
                 "fr": "1.2.30",
                 "to": ""
             },
-            "add": " :is(.weV_qxFz4gF5sPotO10y, .BMtRRwqaJD_95vJFMFD0, .eguwzH_QWTBXry7hiNj3, .qV_CxbowaNkMarye, .qV_CxbowaNkMarye):has([for=\"desktop.settings.downloadQuality\"]) {display: none}"
+            "add": " :is(.weV_qxFz4gF5sPotO10y, .BMtRRwqaJD_95vJFMFD0, .eguwzH_QWTBXry7hiNj3, .qV_CxbowaNkMarye, .Z6yfNoSJ6OjiEBGI5Osr, .H_Y7u72_U2ERiU8oYJeL, .z7oJkATptNVcFF7p1Ey5, .lyZM0ODBjJIOIrNwIRAg):has([for=\"desktop.settings.downloadQuality\"]) {display: none}"
         },
         "downloadicon": {
             "version": {
                 "fr": "1.1.74",
                 "to": ""
             },
-            "add": " .BKsbV2Xl786X9a09XROH, .GWCBhKJqeZal3n5tCQwl, .pX3IkLhEry0wVfiU {display:none}"
+            "add": " .BKsbV2Xl786X9a09XROH, .GWCBhKJqeZal3n5tCQwl, .pX3IkLhEry0wVfiU, .IOXdOZpz_OhQUj2M3A0e, .F9vJGD2_t3IUyzuoDzOb, .STj4jQydYJePRYebt3yA, .UXWTHmb7NDgQJREPJuk7 {display:none}"
         },
         "submenudownload": {
             "version": {
                 "fr": "1.1.74",
                 "to": ""
             },
-            "add": " .pzkhLqffqF_4hucrVVQA, .egE6UQjF_UUoCzvMxREj, .Y98_oiegQgSpY_o7hoKG, .tT_JypfxNakuY1jHgyBN, .zVA1h9TUy8QQBogj {display:none}"
+            "add": " :is(.pzkhLqffqF_4hucrVVQA, .egE6UQjF_UUoCzvMxREj, .Y98_oiegQgSpY_o7hoKG, .tT_JypfxNakuY1jHgyBN, .zVA1h9TUy8QQBogj, .l7XabbfpobRNm8SpemYx, .OS2FSGrMk4JcABLlGUmc, .OAz6EUvqC2CpvN61OoeA, .JGC1d4N3tRQVhxsujuav, .pdB_J8N9s5QD8_KfPCkw, .f9ApJHkCAEwdjoVaC0YX, .QJhiFHy4PAK8GKZ6QM4g)[role=menuitemcheckbox] {display:none}"
         },
         "veryhighstream": {
             "version": {
@@ -2766,6 +2847,14 @@
             },
             "match": "(typeName\\])",
             "replace": "$1 || []"
+        },
+        "pipMiniPlayerRestore": {
+            "version": {
+                "fr": "1.3.2",
+                "to": ""
+            },
+            "match": "(\"mini-player-size-and-position\"[^;]+;[^{}]+\\.useLayoutEffect\\)\\(\\(\\)\\s*=>\\s*\\{)[\\s\\S]{0,800}?(try\\s*\\{[^{}]+\\.resizeTo\\([^{}]+\\}\\s*catch\\s*\\([^)]*\\)\\s*\\{[^{}]+\\})[\\s\\S]{0,800}?(\\},\\s*\\[([\\w$]+),\\s*([\\w$]+),[^\\]]+\\]\\))",
+            "replace": "$1if(!($4&&$5))return;const stopRestore=()=>{clearTimeout(restoreTimer);for(const restoreEventType of [\"pointerdown\",\"keydown\"])$5.removeEventListener(restoreEventType,stopRestore,!0)},restoreTimer=setTimeout(()=>{stopRestore();if(!$5.closed){$2}},300);for(const restoreEventType of [\"pointerdown\",\"keydown\"])$5.addEventListener(restoreEventType,stopRestore,!0);return stopRestore$3"
         },
         "fixHomeV2EmptyResponseCheck": {
             "version": {
@@ -2808,7 +2897,7 @@
                 "fr": "1.1.70",
                 "to": ""
             },
-            "match": "(ADS_PREMIUM,isPremium:).(.{20,60}?isHptoHidden:).",
+            "match": "(ADS_PREMIUM,isPremium:|\\.isPremium=)[\\w$]+(?:\\.payload)?(.{20,300}?isHptoHidden[:=])[\\w$]+(?:\\.payload)?",
             "replace": "$1true$2true"
         },
         "sentry": {
