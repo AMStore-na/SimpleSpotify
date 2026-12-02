@@ -2,7 +2,7 @@
 param
 (
     [Parameter(HelpMessage = 'Latest recommended Spotify version for Windows 10+.')]
-    [string]$latest_full = "1.2.99",
+    [string]$latest_full = "1.3.12",
 
     [Parameter(HelpMessage = 'Latest supported Spotify version for Windows 7-8.1')]
     [string]$last_win7_full = "1.2.5.1006.g22820f93",
@@ -150,8 +150,6 @@ param
 # Ignore errors from `Stop-Process`
 $PSDefaultParameterValues['Stop-Process:ErrorAction'] = [System.Management.Automation.ActionPreference]::SilentlyContinue
 
-$PSDefaultParameterValues['Stop-Process:ErrorAction'] = [System.Management.Automation.ActionPreference]::SilentlyContinue
-
 function Format-LanguageCode {
     
     [CmdletBinding()]
@@ -227,22 +225,216 @@ if ($psv -ge 7) {
 # add Tls12
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;
 
+function Start-ConsoleStage {
+    param([string]$Message, [string]$Version)
+
+    $animate = $Host.Name -eq 'ConsoleHost' -and ![Console]::IsOutputRedirected
+    if ($animate -and !('aimods.ConsoleStage' -as [type])) {
+        try {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace aimods
+{
+    public sealed class ConsoleStage : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Coord
+        {
+            public short X;
+            public short Y;
+
+            public Coord(int x, int y)
+            {
+                X = (short)x;
+                Y = (short)y;
+            }
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetStdHandle(int handle);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern bool ReadConsoleOutputCharacterW(
+            IntPtr output, [Out] char[] text, int length, Coord position, out int read);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern bool WriteConsoleOutputCharacterW(
+            IntPtr output, string text, int length, Coord position, out int written);
+
+        private const int DotCount = 3;
+        private readonly object sync = new object();
+        private readonly IntPtr output = GetStdHandle(-11);
+        private readonly int width;
+        private readonly Coord anchor;
+        private readonly Coord dots;
+        private readonly string labelSuffix;
+        private readonly Timer timer;
+        private string frame = new string(' ', DotCount);
+        private int visibleDots;
+        private bool paused;
+        private bool stopped;
+
+        public ConsoleStage(int column, int row, int bufferWidth)
+        {
+            width = bufferWidth;
+            dots = new Coord(column, row);
+            anchor = new Coord(Math.Max(0, column - 16), row);
+            labelSuffix = Read(anchor, dots.X - anchor.X);
+            if (!String.IsNullOrWhiteSpace(labelSuffix) && Read(dots, DotCount) == frame)
+            {
+                timer = new Timer(Tick, null, Timeout.Infinite, Timeout.Infinite);
+                timer.Change(350, 350);
+            }
+        }
+
+        private string Read(Coord position, int length)
+        {
+            var text = new char[length];
+            int read;
+            return ReadConsoleOutputCharacterW(output, text, length, position, out read) && read == length
+                ? new string(text)
+                : null;
+        }
+
+        private bool Draw(string nextFrame)
+        {
+            // Leave concurrent console output alone if the status row has moved or been overwritten
+            try
+            {
+                if (Console.BufferWidth != width || Read(anchor, dots.X - anchor.X) != labelSuffix ||
+                    Read(dots, DotCount) != frame)
+                    return false;
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+
+            int written;
+            if (!WriteConsoleOutputCharacterW(output, nextFrame, DotCount, dots, out written) || written != DotCount)
+                return false;
+
+            frame = nextFrame;
+            return true;
+        }
+
+        private void Tick(object state)
+        {
+            lock (sync)
+            {
+                if (stopped || paused)
+                    return;
+
+                visibleDots = (visibleDots + 1) % (DotCount + 1);
+                if (!Draw(new string('.', visibleDots).PadRight(DotCount)))
+                    Dispose();
+            }
+        }
+
+        public void Pause()
+        {
+            lock (sync)
+            {
+                if (stopped || paused || timer == null)
+                    return;
+
+                paused = true;
+                timer.Change(Timeout.Infinite, Timeout.Infinite);
+                if (frame[0] == '.' && !Draw(new string(' ', DotCount)))
+                    Dispose();
+                visibleDots = 0;
+            }
+        }
+
+        public void Resume()
+        {
+            lock (sync)
+            {
+                if (stopped || !paused || timer == null)
+                    return;
+
+                paused = false;
+                timer.Change(350, 350);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (sync)
+            {
+                if (stopped)
+                    return;
+
+                stopped = true;
+                if (timer != null)
+                {
+                    timer.Dispose();
+                    if (frame[0] == '.')
+                        Draw(new string(' ', DotCount));
+                }
+            }
+        }
+    }
+}
+'@
+        }
+        catch {
+            $animate = $false
+        }
+    }
+
+    if ($Version) {
+        Write-Host "$Message " -NoNewline
+        Write-Host $Version -ForegroundColor Green -NoNewline:$animate
+    }
+    else {
+        Write-Host $Message -NoNewline:$animate
+    }
+
+    if ($animate) {
+        $rawUI = $Host.UI.RawUI
+        try { $column = $rawUI.CursorPosition.X }
+        catch { return }
+        finally { Write-Host }
+
+        try {
+            $row = $rawUI.CursorPosition.Y - 1
+            $width = $rawUI.BufferSize.Width
+            if ($column -gt 0 -and ($column + 3) -le $width -and $row -ge 0) {
+                return [aimods.ConsoleStage]::new($column, $row, $width)
+            }
+        }
+        catch { return }
+    }
+}
+
+function Stop-ConsoleStage {
+    if ($stageStatus) { $stageStatus.Dispose() }
+}
+
 function Stop-Script {
     param(
         [string]$Message = ($lang).StopScript
     )
 
+    Stop-ConsoleStage
     Write-Host $Message
 
-    switch ($Host.Name) {
-        "Windows PowerShell ISE Host" {
-            pause
-            break
-        }
-        default {
-            Write-Host ($lang).PressAnyKey
-            [void][System.Console]::ReadKey($true)
-            break
+    if (-not $no_pause) {
+        switch ($Host.Name) {
+            "Windows PowerShell ISE Host" {
+                pause
+                break
+            }
+            default {
+                Write-Host ($lang).PressAnyKey
+                [void][System.Console]::ReadKey($true)
+                break
+            }
         }
     }
     Exit
@@ -332,7 +524,7 @@ function Get-SpotifyVersionNumber {
         [string]$SpotifyVersion
     )
 
-    return [Version]($SpotifyVersion -replace '\.g[0-9a-f]{8}$', '')
+    return [Version]($SpotifyVersion -replace '\.g[0-9a-f]+$', '')
 }
 
 function Get-SpotifyInstallerArchitecture {
@@ -422,7 +614,7 @@ function Resolve-SpotifyInstallerVersionFromManifest {
 
     $entry = $selectedVersion.Value
     $fullVersion = [string]$entry.fullversion
-    if ($fullVersion -notmatch '^\d+\.\d+\.\d+\.\d+\.g[0-9a-f]{8}$') {
+   if ($fullVersion -notmatch '^\d+\.\d+\.\d+\.\d+\.g[0-9a-f]+$') {
         throw "Spotify version $($selectedVersion.Name) has invalid fullversion in versions manifest"
     }
 
@@ -612,18 +804,31 @@ function Get-PatchesJson {
 
 
 function incorrectValue {
+    Write-Host "$($lang.Incorrect.TrimEnd()) " -ForegroundColor Red -NoNewline
+    Write-Host "$($lang.Incorrect2.TrimEnd()) " -NoNewline
 
-    Write-Host ($lang).Incorrect"" -ForegroundColor Red -NoNewline
-    Write-Host ($lang).Incorrect2"" -NoNewline
-    Start-Sleep -Milliseconds 1000
-    Write-Host "3" -NoNewline 
-    Start-Sleep -Milliseconds 1000
-    Write-Host " 2" -NoNewline
-    Start-Sleep -Milliseconds 1000
-    Write-Host " 1"
-    Start-Sleep -Milliseconds 1000     
-    Clear-Host
-} 
+    $consoleHost = $Host.Name -eq 'ConsoleHost'
+    $redirected = $consoleHost -and [Console]::IsOutputRedirected
+    $position = $null
+    if ($consoleHost -and !$redirected) {
+        try { $position = $Host.UI.RawUI.CursorPosition }
+        catch { }
+    }
+
+    Write-Host '3' -NoNewline:($null -ne $position)
+    foreach ($seconds in 2, 1) {
+        Start-Sleep -Seconds 1
+        if ($null -ne $position) {
+            try {
+                $Host.UI.RawUI.CursorPosition = $position
+                Write-Host $seconds -NoNewline
+            }
+            catch { $position = $null }
+        }
+    }
+    Start-Sleep -Seconds 1
+    if (!$redirected) { Clear-Host }
+}
 
 function Unlock-Folder {
     $blockFileUpdate = Join-Path $env:LOCALAPPDATA 'Spotify\Update'
@@ -974,15 +1179,23 @@ function Invoke-DownloadMethodWithRetries {
                 Method  = $DownloadMethod
             }
         }
-        catch {
+          catch {
             $lastError = $_.Exception
             Write-Host
 
             if ($attempt -eq 1) {
                 Write-Host ($lang).Download $FileName -ForegroundColor RED
                 Write-DownloadFailureDetails -Method $DownloadMethod -Exception $lastError
-                Write-Host ($lang).Download2`n
-                Start-Sleep -Milliseconds 5000
+                if ($stageStatus) { $stageStatus.Pause() }
+                $retryStatus = Start-ConsoleStage -Message ([string]$lang.Download2).TrimEnd('.', [char]0x2026)
+                try {
+                    Write-Host
+                    Start-Sleep -Seconds 5
+                }
+                finally {
+                    if ($retryStatus) { $retryStatus.Dispose() }
+                    if ($stageStatus) { $stageStatus.Resume() }
+                }
             }
         }
     }
@@ -1351,21 +1564,44 @@ function Remove-TempDirectory {
 }
 
 function DesktopFolder {
+    $methods = @(
+        { [Environment]::GetFolderPath('DesktopDirectory') },
+        {
+            $folders = Get-ItemProperty -LiteralPath 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop
+            $folders.Desktop
+            $folders.'{754AC886-DF64-4CBA-86B5-F7FBF4FBCEF5}'
+        },
+        {
+            if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+                Join-Path $env:USERPROFILE 'Desktop' -ErrorAction Stop
+            }
+        }
+    )
 
-    # If the default Dekstop folder does not exist, then try to find it through the registry.
-    $ErrorActionPreference = 'SilentlyContinue' 
-    if (Test-Path "$env:USERPROFILE\Desktop") {  
-        $desktop_folder = "$env:USERPROFILE\Desktop"  
-    }
+    foreach ($method in $methods) {
+        try { $candidates = & $method }
+        catch {
+            Write-Verbose ("Desktop folder lookup failed: {0}" -f $_.Exception.Message)
+            continue
+        }
 
-    $regedit_desktop_folder = Get-ItemProperty -Path "Registry::HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders\"
-    $regedit_desktop = $regedit_desktop_folder.'{754AC886-DF64-4CBA-86B5-F7FBF4FBCEF5}'
- 
-    if (!(Test-Path "$env:USERPROFILE\Desktop")) {
-        $desktop_folder = $regedit_desktop
+        foreach ($candidate in $candidates) {
+            if ($candidate -isnot [string] -or [string]::IsNullOrWhiteSpace($candidate)) { continue }
+            try {
+                $desktop_folder = [Environment]::ExpandEnvironmentVariables($candidate)
+                if ([IO.Path]::IsPathRooted($desktop_folder) -and
+                    (Test-Path -LiteralPath $desktop_folder -PathType Container -ErrorAction Stop)) {
+                    return $desktop_folder
+                }
+            }
+            catch {
+                Write-Verbose ("Desktop folder lookup failed: {0}" -f $_.Exception.Message)
+            }
+        }
     }
-    return $desktop_folder
+    return $null
 }
+
 function Test-IsAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 
@@ -1557,7 +1793,8 @@ function Add-SpotifyDefenderExclusions {
 
 if (-not $defender_exclusions_off) {
     try {
-        $desktopShortcut = Join-Path (DesktopFolder) 'Spotify.lnk'
+        $desktop_folder = DesktopFolder
+        $desktopShortcut = if ($desktop_folder) { Join-Path $desktop_folder 'Spotify.lnk' } else { $null }
         $currentProcess = [Diagnostics.Process]::GetCurrentProcess()
         try {
             $defenderPowerShellProcess = $currentProcess.MainModule.FileName
@@ -1625,7 +1862,7 @@ if ($win10 -or $win11 -or $win8_1 -or $win8 -or $win12) {
 
     if (Get-AppxPackage -Name SpotifyAB.SpotifyMusic) {
         Write-Host ($lang).MsSpoti`n
-        
+
         if (!($confirm_uninstall_ms_spoti)) {
             do {
                 $ch = Read-Host -Prompt ($lang).MsSpoti2
@@ -1634,21 +1871,12 @@ if ($win10 -or $win11 -or $win8_1 -or $win8 -or $win12) {
                     incorrectValue
                 }
             }
-    
+
             while ($ch -notmatch '^y$|^n$')
         }
         if ($confirm_uninstall_ms_spoti) { $ch = 'y' }
-        if ($ch -eq 'y') {      
-            $previousProgressPreference = $ProgressPreference
-            try {
-                $ProgressPreference = 'SilentlyContinue' # Hiding Progress Bars
-                if ($confirm_uninstall_ms_spoti) { Write-Host ($lang).MsSpoti3`n }
-                if (!($confirm_uninstall_ms_spoti)) { Write-Host ($lang).MsSpoti4`n }
-                Get-AppxPackage -Name SpotifyAB.SpotifyMusic | Remove-AppxPackage
-            }
-            finally {
-                $ProgressPreference = $previousProgressPreference
-            }
+        if ($ch -eq 'y') {
+            $uninstallStoreSpotify = $true
         }
         if ($ch -eq 'n') {
             Stop-Script
@@ -1724,9 +1952,7 @@ if ($spotifyInstalled) {
             if ($confirm_spoti_recomended_uninstall) { $ch = 'y' }
             if ($confirm_spoti_recomended_over) { $ch = 'n' }
             if ($ch -eq 'y') {
-                Write-Host ($lang).DelSpotify`n
-                $null = Unlock-Folder
-                Invoke-SpotifyUninstall -InstalledVersion $offline
+                $uninstallSpotify = $true
             }
             if ($ch -eq 'n') { $ch = $null }
         }
@@ -1783,9 +2009,7 @@ if ($spotifyInstalled) {
                 if ($confirm_spoti_recomended_over) { $ch = 'n' }
                 if ($autoVersionDowngradeUninstall) { $ch = 'y' }
                 if ($ch -eq 'y') {
-                    Write-Host ($lang).DelSpotify`n
-                    $null = Unlock-Folder
-                    Invoke-SpotifyUninstall -InstalledVersion $offline
+                    $uninstallSpotify = $true
                 }
                 if ($ch -eq 'n') { $ch = $null }
             }
@@ -1797,72 +2021,14 @@ if ($spotifyInstalled) {
         }
     }
 }
-
-if (-not $SpotifyPath -and (-not $spotifyInstalled -or $upgrade_client)) {
-
-    Write-Host ($lang).DownSpoti"" -NoNewline
-    Write-Host  $online -ForegroundColor Green
-    Write-Host ($lang).DownSpoti2`n
-    
-    # Delete old version files of Spotify before installing, leave only profile files
-    $ErrorActionPreference = 'SilentlyContinue'
-    Kill-Spotify
-    Start-Sleep -Milliseconds 600
-    $null = Unlock-Folder 
-    Start-Sleep -Milliseconds 200
-    Get-ChildItem $spotifyDirectory -Exclude 'Users', 'prefs' | Remove-Item -Recurse -Force 
-    Start-Sleep -Milliseconds 200
-
-    $tempDirName = "AIMODS_Temp-$(Get-Date -UFormat '%Y-%m-%d_%H-%M-%S')"
-    $tempDirectory = Join-Path ([System.IO.Path]::GetTempPath()) $tempDirName
-    if (-not (Test-Path -LiteralPath $tempDirectory)) { New-Item -ItemType Directory -Path $tempDirectory | Out-Null }
-
-    # Client download
-    downloadSp -DownloadFolder $tempDirectory
-    Write-Host
-
-    Start-Sleep -Milliseconds 200
-
-    # Client installation
-    $setupExe = Join-Path $tempDirectory 'SpotifySetup.exe'
-    Start-Process -FilePath explorer.exe -ArgumentList $setupExe
-    while (-not (get-process | Where-Object { $_.ProcessName -eq 'SpotifySetup' })) {}
-    wait-process -name SpotifySetup
-    Kill-Spotify
-
-    # Upgrade check version Spotify offline
-    $offline = (Get-Item $spotifyExecutable).VersionInfo.FileVersion
-
-    # Upgrade check version Spotify.bak
-    $offline_bak = (Get-Item $exe_bak).VersionInfo.FileVersion
-}
-
-
-
-# Delete Spotify shortcut if it is on desktop
-if ($no_shortcut) {
-    $ErrorActionPreference = 'SilentlyContinue'
-    $desktop_folder = DesktopFolder
-    Start-Sleep -Milliseconds 1000
-    remove-item "$desktop_folder\Spotify.lnk" -Recurse -Force
-}
+$installSpotify = -not $SpotifyPath -and (-not $spotifyInstalled -or $upgrade_client)
+if ($installSpotify) { $offline = $online }
 
 $ch = $null
 
 
-# updated Russian translation
-if ($langCode -eq 'ru' -and [version]$offline -ge [version]"1.1.92.644") { 
-    
-    $webjsonru = Get -Url (Get-Link -e "/patches/Augmented%20translation/ru.json")
-
-    if ($webjsonru -ne $null) {
-
-        $ru = $true
-    }
-}
-
-if ($podcasts_off) { 
-    Write-Host ($lang).PodcatsOff`n 
+if ($podcasts_off) {
+    Write-Host ($lang).PodcatsOff`n
     $ch = 'y'
 }
 if ($podcasts_on) {
@@ -1912,23 +2078,9 @@ if (!($new_theme) -and [version]$offline -ge [version]"1.2.14.1141") {
 
 if ($ch -eq 'n') {
     $not_block_update = $true
-    $ErrorActionPreference = 'SilentlyContinue'
-    if ((Test-Path -LiteralPath $exe_bak) -and $offline -eq $offline_bak) {
-        Remove-Item $spotifyExecutable -Recurse -Force
-        Rename-Item $exe_bak $spotifyExecutable
-    }
 }
 
 $ch = $null
-
-$webjson = Get-PatchesJson -LocalPath $CustomPatchesPath
-        
-if ($webjson -eq $null) { 
-    Write-Host
-    Write-Host "Failed to load patches.json" -ForegroundColor Red
-    Remove-TempDirectory -Directory $tempDirectory
-    Stop-Script
-}
 
 function Get-JsonValue {
     param (
@@ -2039,9 +2191,9 @@ function Helper($paramname, [switch]$CheckOnly) {
             $contents = "fix-old-theme"
             $json = $webjson.others
         }
-        "Fixjs" { 
+        "Fixjs" {
             $n = $name
-            $contents = "searchFixes"
+            $contents = if ($n -eq 'xpui-pip-mini-player.js') { 'pipMiniPlayerRestore' } else { 'searchFixes' }
             $name = "patches.json.others."
             $json = $webjson.others
         }
@@ -2124,6 +2276,10 @@ function Helper($paramname, [switch]$CheckOnly) {
                 $Custom.LyricsVariationsInNPV.value = "CONTROL"
             }
 
+            if ([version]$offline -ge [version]'1.3.1' -and $Custom.PSObject.Properties.Name -contains 'SkipNextTooltip') {
+                $Custom.SkipNextTooltip.value = "compact"
+            }
+
             if ([version]$offline -eq [version]'1.2.30.1135') { Move-Json -n 'QueueOnRightPanel' -t $Enable -f $Disable }
 
             if ([version]$offline -le [version]'1.2.50.335') {
@@ -2172,7 +2328,7 @@ function Helper($paramname, [switch]$CheckOnly) {
                     if (!($rightsidebarcolor)) { Remove-Json -j $Enable -p 'RightSidebarColors' }
                 }
             }
-  if (!$premium) { Remove-Json -j $Enable -p 'RemoteDownloads', 'Magpie', 'MagpiePrompting', 'MagpieScheduling', 'MagpieCuration' }
+            if (!$premium) { Remove-Json -j $Enable -p 'RemoteDownloads', 'Magpie', 'MagpiePrompting', 'MagpieScheduling', 'MagpieCuration', 'MagpieAudiobookRows' }
 
             # Disable unimportant exp
             if ($exp_spotify) {
@@ -2385,69 +2541,41 @@ function Helper($paramname, [switch]$CheckOnly) {
         }
     }
     $paramdata = $xpui
-    $novariable = "Didn't find variable "
+   $translate = $paramname -eq 'RuTranslate'
 
     foreach ($contentName in @($contents)) {
-        if ([string]::IsNullOrEmpty($contentName)) {
-            continue
-        }
-
+        if ([string]::IsNullOrEmpty($contentName)) { continue }
         $contentPatch = Get-JsonValue -Object $json -Name $contentName
-        if ($null -eq $contentPatch) {
-            continue
+        if (-not (Test-PatchVersionMatch -Patch $contentPatch -Translate:$translate)) { continue }
+        if ($CheckOnly) { return $true }
+
+        $matchValue = Get-JsonValue -Object $contentPatch -Name 'match'
+        $replaceValue = Get-JsonValue -Object $contentPatch -Name 'replace'
+        if ($null -eq $matchValue -or $null -eq $replaceValue) { continue }
+
+        $matchPatterns = @($matchValue)
+        $replacements = @($replaceValue)
+        $isMultiple = $matchPatterns.Count -gt 1
+        $logMissing = if ($isMultiple) {
+            $paramname -notin 'MinJs', 'MinJson', 'Cssmin'
+        } else {
+            -not $translate -or $err_ru
         }
 
-        if ((Get-JsonValue -Object $contentPatch -Name 'disable') -eq $true) {
-            continue
-        }
-
-        $translate = $paramname -eq "RuTranslate"
-        $checkVer = Test-PatchVersionMatch -Patch $contentPatch -Translate:$translate
-
-        if ($checkVer) {
-            if ($CheckOnly) { return $true }
-
-            $matchValue = Get-JsonValue -Object $contentPatch -Name 'match'
-            $replaceValue = Get-JsonValue -Object $contentPatch -Name 'replace'
-            if ($null -eq $matchValue -or $null -eq $replaceValue) {
+        for ($i = 0; $i -lt $matchPatterns.Count; $i++) {
+            $pattern = $matchPatterns[$i]
+            $result = $paramdata -replace $pattern, $replacements[$i]
+            # No match returns the original string, but empty strings also share an instance
+            if (-not $logMissing -or -not [object]::ReferenceEquals($paramdata, $result)) {
+                $paramdata = $result
                 continue
             }
+            if ($paramdata.Length -eq 0 -and $paramdata -match $pattern) { continue }
 
-            $matchPatterns = @($matchValue)
-            $replacements = @($replaceValue)
-
-            if ($matchPatterns.Count -gt 1) {
-
-                $count = $matchPatterns.Count - 1
-                $numbers = 0
-
-                While ($numbers -le $count) {
-
-                    if ($paramdata -match $matchPatterns[$numbers]) {
-                        $paramdata = $paramdata -replace $matchPatterns[$numbers], $replacements[$numbers]
-                    }
-                    else {
-                        $notlog = "MinJs", "MinJson", "Cssmin"
-                        if ($paramname -notin $notlog) {
-
-                            Write-Host $novariable -ForegroundColor red -NoNewline
-                            Write-Host "$name$contentName $numbers"'in'$n
-                        }
-                    }
-                    $numbers++
-                }
-            }
-            if ($matchPatterns.Count -eq 1) {
-                if ($paramdata -match $matchPatterns[0]) {
-                    $paramdata = $paramdata -replace $matchPatterns[0], $replacements[0]
-                }
-                else {
-                    if (!($translate) -or $err_ru) {
-                        Write-Host $novariable -ForegroundColor red -NoNewline
-                        Write-Host "$name$contentName"'in'$n
-                    }
-                }
-            }
+            $patchLabel = "$name$contentName"
+            if ($isMultiple) { $patchLabel += " $i" }
+            Write-Host "Didn't find variable " -ForegroundColor red -NoNewline
+            Write-Host $patchLabel 'in' $n
         }
     }
     if ($CheckOnly) { return $false }
@@ -2571,6 +2699,7 @@ function injection {
                 $stream = $entry.Open()
             }
 
+            $stream.SetLength(0)
             $writer = [System.IO.StreamWriter]::new($stream)
             $writer.Write($fileContent)
 
@@ -2593,13 +2722,33 @@ function injection {
                 $filesToInject = if ($FilesToInject) { $FilesToInject } else { $FileNames }
 
                 foreach ($fileName in $filesToInject) {
+                    $resourcePath = "/$FolderInArchive/$fileName"
                     if ($fileName.EndsWith(".js")) {
-                        $modifiedIndexContent = $indexContent.Insert($scriptTagIndex, "<script defer=`"defer`" src=`"/$FolderInArchive/$fileName`"></script>")
-                        $indexContent = $modifiedIndexContent
+                        $tagName = 'script'
+                        $attribute = 'src'
+                        $insertIndex = $scriptTagIndex
+                        $tag = "<script defer=`"defer`" src=`"$resourcePath`"></script>"
                     }
                     elseif ($fileName.EndsWith(".css")) {
-                        $modifiedIndexContent = $indexContent.Insert($headTagIndex, "<link href=`"/$FolderInArchive/$fileName`" rel=`"stylesheet`">")
-                        $indexContent = $modifiedIndexContent
+                        $tagName = 'link'
+                        $attribute = 'href'
+                        $insertIndex = $headTagIndex
+                        $tag = "<link href=`"$resourcePath`" rel=`"stylesheet`">"
+                    }
+                    else { continue }
+
+                    $connectionPattern = '(?i)<' + $tagName + '(?=\s)(?:[^>"'']|"[^"]*"|''[^'']*'')*?\s' +
+                        $attribute + '\s*=\s*(["''])(?-i:' + [regex]::Escape($resourcePath) + ')\1'
+                    if ([regex]::IsMatch($indexContent, $connectionPattern)) { continue }
+
+                    $indexContent = $indexContent.Insert($insertIndex, $tag)
+
+                    # Shift the other insertion point without reordering same-type files
+                    if ($tagName -eq 'script') {
+                        if ($headTagIndex -ge $insertIndex) { $headTagIndex += $tag.Length }
+                    }
+                    elseif ($scriptTagIndex -ge $insertIndex) {
+                        $scriptTagIndex += $tag.Length
                     }
                 }
 
@@ -2666,29 +2815,9 @@ function Extract-WebpackModules {
     $searchStartMarker = Encode-UTF16LE -Bytes $StartMarker
     $searchEndMarker = Encode-UTF16LE -Bytes $EndMarker
 
-    function IndexOfBytes($haystack, $needle, [int]$startIndex = 0) {
-        if ($startIndex -lt 0) { $startIndex = 0 }
-        $haystackLength = $haystack.Length
-        $needleLength = $needle.Length
-        $searchLimit = $haystackLength - $needleLength
-        if ($searchLimit -lt $startIndex) { return -1 }
-        $firstNeedleByte = $needle[0]
-        for ($i = $startIndex; $i -le $searchLimit; $i++) {
-            if ($haystack[$i] -eq $firstNeedleByte) {
-                $found = $true
-                for ($j = 1; $j -lt $needleLength; $j++) {
-                    if ($haystack[$i + $j] -ne $needle[$j]) {
-                        $found = $false
-                        break
-                    }
-                }
-                if ($found) { return $i }
-            }
-        }
-        return -1
-    }
+    Initialize-BinaryScanner
 
-    $startIdx = IndexOfBytes $fileContent $searchStartMarker 2
+    $startIdx = [BinaryScannerV5]::FindBytes($fileContent, $searchStartMarker, 2)
     if ($startIdx -eq -1) {
         Write-Error "Start marker not found"
         exit 1
@@ -2696,7 +2825,7 @@ function Extract-WebpackModules {
     Write-Debug "Start marker found at index $startIdx"
 
     $endMarkerSearchOffset = $startIdx + $searchStartMarker.Length
-    $endIdx = IndexOfBytes $fileContent $searchEndMarker $endMarkerSearchOffset
+    $endIdx = [BinaryScannerV5]::FindBytes($fileContent, $searchEndMarker, $endMarkerSearchOffset)
     if ($endIdx -eq -1) {
         Write-Error "End marker not found after index $endMarkerSearchOffset"
         exit 1
@@ -2713,11 +2842,24 @@ function Extract-WebpackModules {
     $duration = [math]::Round(($scriptEnd - $scriptStart).TotalSeconds, 1)
     Write-Debug "=== Execution completed in $duration seconds ==="
 
+
     return $decodedString
 }
 
+function Test-BinaryBackupNeeded {
+    param([string]$Path, $Patches, [version]$Version)
+
+    $content = [IO.File]::ReadAllText($Path, [Text.Encoding]::GetEncoding(1251))
+    $gabo = if ($Version -gt [version]'1.2.73.474') { $Patches.block_gabo2 } else { $Patches.block_gabo }
+    foreach ($patch in $Patches.block_update, $Patches.block_slots, $Patches.block_slots_2, $Patches.block_slots_3, $gabo) {
+        # A cached regex can retain the entire binary on Windows PowerShell
+        if ([regex]::new([string]$patch.add, 'IgnoreCase').IsMatch($content)) { return $false }
+    }
+    return $true
+}
+
 function Initialize-BinaryScanner {
-    if (([System.Management.Automation.PSTypeName]'BinaryScannerV3').Type) {
+    if (([System.Management.Automation.PSTypeName]'BinaryScannerV5').Type) {
         return
     }
 
@@ -2726,11 +2868,16 @@ using System;
 using System.Collections.Generic;
 
 // Bump the type name when the scanner API changes
-public static class BinaryScannerV3 {
+public static class BinaryScannerV5 {
     public static int FindBytes(byte[] data, byte[] pattern, int start) {
-        if (data == null || pattern == null || pattern.Length == 0) return -1;
+        return FindBytes(data, pattern, start, data == null ? 0 : data.Length);
+    }
+
+    public static int FindBytes(byte[] data, byte[] pattern, int start, int length) {
+        if (data == null || pattern == null || pattern.Length == 0 || length < pattern.Length) return -1;
         if (start < 0) start = 0;
-        for (int i = start; i <= data.Length - pattern.Length; i++) {
+        int end = (int)Math.Min(data.Length, (long)start + length);
+        for (int i = start; i <= end - pattern.Length; i++) {
             if (data[i] != pattern[0]) continue;
             bool matched = true;
             for (int j = 1; j < pattern.Length; j++) {
@@ -2783,34 +2930,20 @@ public static class BinaryScannerV3 {
 
     public static List<int> FindXrefArm64(byte[] data, ulong stringRVA, ulong sectionRVA, uint sectionRawPtr, uint sectionSize) {
         List<int> results = new List<int>();
-        for (uint i = 0; i < sectionSize; i += 4) {
-            ulong fileOffset = (ulong)sectionRawPtr + i;
-            if ((ulong)i + 8 > sectionSize || fileOffset + 8 > (ulong)data.Length) break;
-            uint inst1 = BitConverter.ToUInt32(data, (int)fileOffset);
+        if (sectionRawPtr >= data.Length) return results;
+        int start = (int)sectionRawPtr;
+        int length = (int)Math.Min((long)sectionSize, data.Length - start);
+        for (int p = start; p <= start + length - 8; p += 4) {
+            if ((data[p + 3] & 0x9F) != 0x90 || data[p + 7] != 0x91) continue;
+            uint pageLoad = BitConverter.ToUInt32(data, p);
+            uint add = BitConverter.ToUInt32(data, p + 4);
+            if ((add & 0x00C00000) != 0 || ((add >> 5) & 31) != (pageLoad & 31)) continue;
 
-            // ADRP
-            if ((inst1 & 0x9F000000) == 0x90000000) {
-                int rd = (int)(inst1 & 0x1F);
-                long immLo = (inst1 >> 29) & 3;
-                long immHi = (inst1 >> 5) & 0x7FFFF;
-                long imm = (immHi << 2) | immLo;
-                if ((imm & 0x100000) != 0) { imm |= unchecked((long)0xFFFFFFFFFFE00000); }
-                imm = imm << 12;
-                ulong pc = sectionRVA + i;
-                ulong pcPage = pc & 0xFFFFFFFFFFFFF000;
-                ulong page = (ulong)((long)pcPage + imm);
-
-                uint inst2 = BitConverter.ToUInt32(data, (int)fileOffset + 4);
-                // ADD
-                if ((inst2 & 0xFFC00000) == 0x91000000) {
-                    int rn = (int)((inst2 >> 5) & 0x1F);
-                    if (rn == rd) {
-                        long imm12 = (inst2 >> 10) & 0xFFF;
-                        ulong target = page + (ulong)imm12;
-                        if (target == stringRVA) { results.Add((int)fileOffset); }
-                    }
-                }
-            }
+            long pages = (((pageLoad >> 5) & 0x7FFFF) << 2) | ((pageLoad >> 29) & 3);
+            if ((pages & 0x100000) != 0) pages -= 0x200000;
+            ulong pcPage = (sectionRVA + (uint)(p - start)) & ~0xFFFUL;
+            ulong address = pcPage + (ulong)(pages << 12) + ((add >> 10) & 0xFFF);
+            if (address == stringRVA) results.Add(p);
         }
         return results;
     }
@@ -2850,6 +2983,43 @@ public static class BinaryScannerV3 {
         return result.ToArray();
     }
 
+    public static uint[] FindX64BlockSlotsSequenceEnums(byte[] bytes, int offset, int branchOffset, bool matchTaken) {
+        var candidates = new List<uint>(0x3FF);
+        for (uint value = 1; value <= 0x3FF; value++) candidates.Add(value);
+
+        long subtracted = 0;
+        long? zeroForValue = null;
+        while (offset <= branchOffset && offset >= 0 && offset <= bytes.Length - 2) {
+            byte opcode = bytes[offset], operand = bytes[offset + 1];
+            if ((opcode == 0x83 || opcode == 0x81) && (operand == 0xE9 || operand == 0xF9)) {
+                int immediate = opcode == 0x83 ? (sbyte)bytes[offset + 2] : BitConverter.ToInt32(bytes, offset + 2);
+                // ECX is the original enum minus all preceding subtractions
+                zeroForValue = subtracted + immediate;
+                if (operand == 0xE9) subtracted = zeroForValue.Value;
+                offset += opcode == 0x83 ? 3 : 6;
+                continue;
+            }
+
+            bool jumpOnEqual;
+            int length;
+            if (opcode == 0x74 || opcode == 0x75) {
+                jumpOnEqual = opcode == 0x74;
+                length = 2;
+            } else if (opcode == 0x0F && (operand == 0x84 || operand == 0x85) && offset <= bytes.Length - 6) {
+                jumpOnEqual = operand == 0x84;
+                length = 6;
+            } else break;
+            if (!zeroForValue.HasValue) break;
+
+            // Earlier jumps must fall through to reach the requested branch
+            bool mustEqual = jumpOnEqual == (offset == branchOffset && matchTaken);
+            candidates.RemoveAll(value => (value == zeroForValue.Value) != mustEqual);
+            if (offset == branchOffset || candidates.Count == 0) return candidates.ToArray();
+            offset += length;
+        }
+        return Array.Empty<uint>();
+    }
+
     public static long[] FindFunctionRange(byte[] bytes, int runtimeFunctionsRawPtr, int runtimeFunctionsRawSize, long rva, long codeRva, long codeSize) {
         if (bytes == null || runtimeFunctionsRawPtr < 0 || runtimeFunctionsRawSize <= 0 || codeSize <= 0) return Array.Empty<long>();
         long runtimeFunctionsEnd = Math.Min(bytes.Length, (long)runtimeFunctionsRawPtr + runtimeFunctionsRawSize);
@@ -2878,8 +3048,10 @@ public static class BinaryScannerV3 {
         long bestFinish = -1;
         for (int p = runtimeFunctionsRawPtr; (long)p + 8 <= runtimeFunctionsEnd; p += 8) {
             long begin = BitConverter.ToUInt32(bytes, p);
+            // Even a full ARM64 unwind header has only 18 bits for the length in instructions
+            if (begin < codeRva || begin > rva || rva - begin >= 0x3FFFF * 4L || begin < bestBegin) continue;
             uint unwind = BitConverter.ToUInt32(bytes, p + 4);
-            if (begin < codeRva || begin >= codeEnd || unwind == 0) continue;
+            if (unwind == 0) continue;
 
             long length;
             uint flag = unwind & 3;
@@ -2896,7 +3068,7 @@ public static class BinaryScannerV3 {
             }
 
             long finish = begin + length;
-            if (length <= 0 || finish > codeEnd || rva < begin || rva >= finish) continue;
+            if (finish > codeEnd || rva >= finish) continue;
             if (bestBegin < 0 || begin > bestBegin || (begin == bestBegin && finish < bestFinish)) {
                 bestBegin = begin;
                 bestFinish = finish;
@@ -2905,19 +3077,36 @@ public static class BinaryScannerV3 {
         return bestBegin < 0 ? Array.Empty<long>() : new long[] { bestBegin, bestFinish };
     }
 
+    public static int FindArm64ListPlayerOwnerPage(byte[] bytes, int start, int addOffset) {
+        if (start < 0 || addOffset < start || addOffset > bytes.Length - 4) return -1;
+        uint add = BitConverter.ToUInt32(bytes, addOffset);
+        uint register = (add >> 5) & 31;
+        if ((add & 0xFFC0001F) != 0x91000000 || register < 19 || register > 28) return -1;
+
+        for (int p = addOffset - 4; p >= start; p -= 4) {
+            uint word = BitConverter.ToUInt32(bytes, p);
+            if ((word & 0xFC000000) == 0x94000000) continue;
+            bool isPage = (word & 0x9F000000) == 0x90000000;
+            if ((word & 31) == register)
+                return isPage && BitConverter.ToUInt32(bytes, p + 4) == add ? p : -1;
+            // Calls preserve X19-X28 and the allowed straight-line instructions only write Rd or memory
+            uint op = word >> 24;
+            if (!isPage && op != 0x18 && op != 0x2A && op != 0x39 && op != 0x52 &&
+                op != 0x53 && op != 0x91 && op != 0xAA && op != 0xF9) return -1;
+        }
+        return -1;
+    }
+
     public static int[] FindArm64BlockSlotsCallers(byte[] bytes, int start, int length, uint enumValue) {
         var result = new List<int>();
-        if (bytes == null || enumValue > 0xFFFF) return result.ToArray();
+        if (bytes == null || length < 12 || enumValue > 0xFFFF) return result.ToArray();
         if (start < 0) start = 0;
         int end = (int)Math.Min(bytes.Length, (long)start + length);
         uint movEnum = 0x52800001 | (enumValue << 5);
-        for (int p = start; p + 12 <= end; p += 4) {
-            uint call = BitConverter.ToUInt32(bytes, p);
-            uint branch = BitConverter.ToUInt32(bytes, p + 4);
-            uint loadEnum = BitConverter.ToUInt32(bytes, p + 8);
-            if ((call & 0xFC000000) != 0x94000000) continue;
-            if ((branch & 0xFFF8001F) != 0x37000000) continue;
-            if (loadEnum == movEnum) result.Add(p);
+        for (int p = start; p <= end - 12; p += 4) {
+            if (bytes[p + 11] != 0x52 || BitConverter.ToUInt32(bytes, p + 8) != movEnum) continue;
+            if ((bytes[p + 3] & 0xFC) != 0x94) continue;
+            if ((BitConverter.ToUInt32(bytes, p + 4) & 0xFFF8001F) == 0x37000000) result.Add(p);
         }
         return result.ToArray();
     }
@@ -3142,8 +3331,8 @@ function Get-UniqueBinaryAnchor {
 
     $anchorText = if ($NullTerminated) { "$Text`0" } else { $Text }
     $anchor = [Text.Encoding]::ASCII.GetBytes($anchorText)
-    $anchorOffset = [BinaryScannerV3]::FindBytes($Bytes, $anchor, 0)
-    if ($anchorOffset -lt 0 -or [BinaryScannerV3]::FindBytes($Bytes, $anchor, $anchorOffset + 1) -ge 0) {
+    $anchorOffset = [BinaryScannerV5]::FindBytes($Bytes, $anchor, 0)
+    if ($anchorOffset -lt 0 -or [BinaryScannerV5]::FindBytes($Bytes, $anchor, $anchorOffset + 1) -ge 0) {
         throw "$Text anchor was not found uniquely"
     }
 
@@ -3161,13 +3350,17 @@ function Get-UniqueBinaryAnchor {
 function Read-Arm64Instruction {
     param(
         [byte[]]$Bytes,
-        [int64]$Offset
+        [int64]$Offset,
+        [int]$Count = 1
     )
 
-    if ($Offset -lt 0 -or $Offset + 4 -gt $Bytes.Length -or ($Offset % 4) -ne 0) {
+    if ($Offset -lt 0 -or $Count -lt 1 -or $Offset + 4L * $Count -gt $Bytes.Length -or ($Offset % 4) -ne 0) {
         throw 'ARM64 instruction is outside the file or unaligned'
     }
-    return [BitConverter]::ToUInt32($Bytes, [int]$Offset)
+    if ($Count -eq 1) { return [BitConverter]::ToUInt32($Bytes, [int]$Offset) }
+    $words = [uint32[]]::new($Count)
+    [Buffer]::BlockCopy($Bytes, [int]$Offset, $words, 0, 4 * $Count)
+    return $words
 }
 
 function ConvertFrom-Arm64SignedImmediate {
@@ -3264,7 +3457,7 @@ function Get-BinaryPatchFunctionRange {
     )
 
     if ($PeInfo.Architecture -eq 'x64') {
-        return , ([BinaryScannerV3]::FindFunctionRange(
+        return , ([BinaryScannerV5]::FindFunctionRange(
             $Bytes,
             [int]$Context.RuntimeFunctions.RawPtr,
             [int]$Context.RuntimeFunctions.RawSize,
@@ -3274,7 +3467,7 @@ function Get-BinaryPatchFunctionRange {
         ))
     }
     if ($PeInfo.Architecture -eq 'ARM64') {
-        return , ([BinaryScannerV3]::FindArm64FunctionRange(
+        return , ([BinaryScannerV5]::FindArm64FunctionRange(
             $Bytes,
             [int]$Context.RuntimeFunctions.RawPtr,
             [int]$Context.RuntimeFunctions.RawSize,
@@ -3303,7 +3496,7 @@ function Find-ResetDllSignBinaryPatchLocation {
 
     switch ($PeInfo.Architecture) {
         'x64' {
-            $anchorRefs = @([BinaryScannerV3]::FindRipLeaRefs(
+            $anchorRefs = @([BinaryScannerV5]::FindRipLeaRefs(
                 $Bytes,
                 [int]$context.Text.RawPtr,
                 [int]$context.Text.RawSize,
@@ -3315,7 +3508,7 @@ function Find-ResetDllSignBinaryPatchLocation {
             $patchedBytes = Convert-HexStringToBytes 'B8 01 00 00 00 C3'
         }
         'ARM64' {
-            $anchorRefs = @([BinaryScannerV3]::FindXrefArm64(
+            $anchorRefs = @([BinaryScannerV5]::FindXrefArm64(
                 $Bytes,
                 [uint64]$anchor.Rva,
                 [uint64]$context.Text.VirtualAddress,
@@ -3356,7 +3549,7 @@ function Find-ResetDllSignBinaryPatchLocation {
     }
     $patchOffset = [int64]$patchOffset
 
-    if ([BinaryScannerV3]::MatchBytes($Bytes, [int]$patchOffset, $patchedBytes)) {
+    if ([BinaryScannerV5]::MatchBytes($Bytes, [int]$patchOffset, $patchedBytes)) {
         $state = 'Patched'
         $originalBytes = $null
     }
@@ -3481,13 +3674,13 @@ function Read-X64BlockSlotsField {
         'CmpRdiBl' { $disp8 = Convert-HexStringToBytes '38 5F'; $disp32 = Convert-HexStringToBytes '38 9F' }
     }
 
-    if ([BinaryScannerV3]::MatchBytes($Bytes, $Offset, $disp8) -and ($Offset + 3) -le $Bytes.Length) {
+    if ([BinaryScannerV5]::MatchBytes($Bytes, $Offset, $disp8) -and ($Offset + 3) -le $Bytes.Length) {
         return [PSCustomObject]@{
             Value      = [int64](Read-X64SignedByte -Bytes $Bytes -Offset ($Offset + 2))
             NextOffset = $Offset + 3
         }
     }
-    if ([BinaryScannerV3]::MatchBytes($Bytes, $Offset, $disp32) -and ($Offset + 6) -le $Bytes.Length) {
+    if ([BinaryScannerV5]::MatchBytes($Bytes, $Offset, $disp32) -and ($Offset + 6) -le $Bytes.Length) {
         return [PSCustomObject]@{
             Value      = [int64][BitConverter]::ToInt32($Bytes, $Offset + 2)
             NextOffset = $Offset + 6
@@ -3495,102 +3688,6 @@ function Read-X64BlockSlotsField {
     }
 
     throw "Unexpected block_slots field instruction"
-}
-
-function Get-X64BlockSlotsMapperSequenceEnum {
-    param(
-        [byte[]]$Bytes,
-        [int]$SequenceOffset,
-        [int]$BranchOffset,
-        [bool]$MatchTaken = $true
-    )
-
-    $movEcxR8d = Convert-HexStringToBytes '41 8B C8'
-    $subEcx8 = Convert-HexStringToBytes '83 E9'
-    $subEcx32 = Convert-HexStringToBytes '81 E9'
-    $cmpEcx8 = Convert-HexStringToBytes '83 F9'
-    $cmpEcx32 = Convert-HexStringToBytes '81 F9'
-    if (-not [BinaryScannerV3]::MatchBytes($Bytes, $SequenceOffset, $movEcxR8d)) {
-        return @()
-    }
-
-    $matches = @()
-    for ($enumValue = 1; $enumValue -le 0x3FF; $enumValue++) {
-        $ecx = [int64]$enumValue
-        $zeroFlag = $false
-        $hasFlags = $false
-        $cursor = $SequenceOffset + $movEcxR8d.Length
-        $valid = $true
-        $matched = $false
-
-        while ($cursor -le $BranchOffset) {
-            if ([BinaryScannerV3]::MatchBytes($Bytes, $cursor, $subEcx8)) {
-                $ecx -= [int64](Read-X64SignedByte -Bytes $Bytes -Offset ($cursor + 2))
-                $zeroFlag = ($ecx -eq 0)
-                $hasFlags = $true
-                $cursor += 3
-                continue
-            }
-            if ([BinaryScannerV3]::MatchBytes($Bytes, $cursor, $subEcx32)) {
-                $ecx -= [int64][BitConverter]::ToInt32($Bytes, $cursor + 2)
-                $zeroFlag = ($ecx -eq 0)
-                $hasFlags = $true
-                $cursor += 6
-                continue
-            }
-            if ([BinaryScannerV3]::MatchBytes($Bytes, $cursor, $cmpEcx8)) {
-                $compareValue = [int64](Read-X64SignedByte -Bytes $Bytes -Offset ($cursor + 2))
-                $zeroFlag = ($ecx -eq $compareValue)
-                $hasFlags = $true
-                $cursor += 3
-                continue
-            }
-            if ([BinaryScannerV3]::MatchBytes($Bytes, $cursor, $cmpEcx32)) {
-                $compareValue = [int64][BitConverter]::ToInt32($Bytes, $cursor + 2)
-                $zeroFlag = ($ecx -eq $compareValue)
-                $hasFlags = $true
-                $cursor += 6
-                continue
-            }
-
-            $branchLength = 0
-            $branchOnEqual = $false
-            if (($cursor + 2) -le $Bytes.Length -and ($Bytes[$cursor] -eq 0x74 -or $Bytes[$cursor] -eq 0x75)) {
-                $branchLength = 2
-                $branchOnEqual = ($Bytes[$cursor] -eq 0x74)
-            }
-            elseif (($cursor + 6) -le $Bytes.Length -and $Bytes[$cursor] -eq 0x0F -and
-                ($Bytes[$cursor + 1] -eq 0x84 -or $Bytes[$cursor + 1] -eq 0x85)) {
-                $branchLength = 6
-                $branchOnEqual = ($Bytes[$cursor + 1] -eq 0x84)
-            }
-            else {
-                $valid = $false
-                break
-            }
-
-            if (-not $hasFlags) {
-                $valid = $false
-                break
-            }
-            $branchTaken = if ($branchOnEqual) { $zeroFlag } else { -not $zeroFlag }
-            if ($cursor -eq $BranchOffset) {
-                $matched = if ($MatchTaken) { $branchTaken } else { -not $branchTaken }
-                break
-            }
-            if ($branchTaken) {
-                $valid = $false
-                break
-            }
-            $cursor += $branchLength
-        }
-
-        if ($valid -and $matched) {
-            $matches += [uint32]$enumValue
-        }
-    }
-
-    return $matches
 }
 
 function Get-X64BlockSlotsMapperEnumValue {
@@ -3640,7 +3737,7 @@ function Get-X64BlockSlotsMapperEnumValue {
         foreach ($stringCase in $stringCases) {
             $caseOffset = [int]$anchorRef - $stringCase.PrefixLength
             if ($caseOffset -lt $mapperOffset -or
-                -not [BinaryScannerV3]::MatchMaskedBytes($Bytes, $caseOffset, $stringCase.Pattern, $stringCase.Mask)) {
+                -not [BinaryScannerV5]::MatchMaskedBytes($Bytes, $caseOffset, $stringCase.Pattern, $stringCase.Mask)) {
                 continue
             }
 
@@ -3703,14 +3800,14 @@ function Get-X64BlockSlotsMapperEnumValue {
                 $branchOffset = [int]$dispatch.Offset
                 $selectsEquality = ($dispatch.BranchOnEqual -eq $dispatch.MatchTaken)
                 if ($selectsEquality -and $branchOffset -ge ($mapperOffset + 4) -and
-                    [BinaryScannerV3]::MatchBytes($Bytes, $branchOffset - 4, $cmpR8d8)) {
+                    [BinaryScannerV5]::MatchBytes($Bytes, $branchOffset - 4, $cmpR8d8)) {
                     $enumValue = [int64](Read-X64SignedByte -Bytes $Bytes -Offset ($branchOffset - 1))
                     if ($enumValue -gt 0 -and $enumValue -le 0x3FF) {
                         $enumValues['{0:X}' -f $enumValue] = [uint32]$enumValue
                     }
                 }
                 if ($selectsEquality -and $branchOffset -ge ($mapperOffset + 7) -and
-                    [BinaryScannerV3]::MatchBytes($Bytes, $branchOffset - 7, $cmpR8d32)) {
+                    [BinaryScannerV5]::MatchBytes($Bytes, $branchOffset - 7, $cmpR8d32)) {
                     $enumValue = [BitConverter]::ToUInt32($Bytes, $branchOffset - 4)
                     if ($enumValue -gt 0 -and $enumValue -le 0x3FF) {
                         $enumValues['{0:X}' -f $enumValue] = $enumValue
@@ -3719,14 +3816,11 @@ function Get-X64BlockSlotsMapperEnumValue {
 
                 $sequenceStart = [Math]::Max($mapperOffset, $branchOffset - 0x100)
                 for ($candidateOffset = $sequenceStart; $candidateOffset -lt $branchOffset; $candidateOffset++) {
-                    if (-not [BinaryScannerV3]::MatchBytes($Bytes, $candidateOffset, $movEcxR8d)) {
+                    if (-not [BinaryScannerV5]::MatchBytes($Bytes, $candidateOffset, $movEcxR8d)) {
                         continue
                     }
-                    $sequenceEnums = @(Get-X64BlockSlotsMapperSequenceEnum `
-                            -Bytes $Bytes `
-                            -SequenceOffset $candidateOffset `
-                            -BranchOffset $branchOffset `
-                            -MatchTaken $dispatch.MatchTaken)
+                    $sequenceEnums = [BinaryScannerV5]::FindX64BlockSlotsSequenceEnums(
+                        $Bytes, ($candidateOffset + $movEcxR8d.Length), $branchOffset, $dispatch.MatchTaken)
                     foreach ($enumValue in $sequenceEnums) {
                         $enumValues['{0:X}' -f [uint32]$enumValue] = [uint32]$enumValue
                     }
@@ -3751,7 +3845,7 @@ function Get-X64BlockSlotsPredicateInfo {
     )
 
     try {
-        $runtimeRange = [BinaryScannerV3]::FindFunctionRange(
+        $runtimeRange = [BinaryScannerV5]::FindFunctionRange(
             $Bytes,
             [int]$RuntimeFunctions.RawPtr,
             [int]$RuntimeFunctions.RawSize,
@@ -3783,13 +3877,34 @@ function Get-X64BlockSlotsPredicateInfo {
 
         $codeOffset = [int]$functionOffset
         $endbr64 = Convert-HexStringToBytes 'F3 0F 1E FA'
-        if ([BinaryScannerV3]::MatchBytes($Bytes, $codeOffset, $endbr64)) {
+        if ([BinaryScannerV5]::MatchBytes($Bytes, $codeOffset, $endbr64)) {
             $codeOffset += $endbr64.Length
+        }
+
+        # The compact predicate keeps the object in RBX and returns false through AL
+        if ($functionEndOffset - $codeOffset -eq 0x3A) {
+            $code = [BitConverter]::ToString($Bytes, $codeOffset, 0x3A).Replace('-', '')
+            $pattern = '(?x)^4053 4883EC20 80B9D900000000 (488BD9|EB2390) 7408 8A81D8000000 EB1A ' +
+                '80797800 7412 E8.{8} 84C0 7505 384370 7404 B001 EB02 32C0 4883C420 5B C3$'
+            if ($code -cmatch $pattern) {
+                $helper = $codeOffset + 0x25 + [BitConverter]::ToInt32($Bytes, $codeOffset + 0x21)
+                if ($helper -lt $textStart -or $helper -ge $textEnd) { return $null }
+                return [PSCustomObject]@{
+                    PredicateRva = $TargetRva
+                    FunctionOffset = $functionOffset
+                    FunctionEnd = $functionEndOffset
+                    PatchOffset = $codeOffset + 0x0D
+                    ReturnOffset = $codeOffset + 0x32
+                    OriginalBytes = Convert-HexStringToBytes '48 8B D9'
+                    PatchedBytes = Convert-HexStringToBytes 'EB 23 90'
+                    State = if ($Matches[1] -eq '488BD9') { 'Original' } else { 'Patched' }
+                }
+            }
         }
 
         $prologue = Convert-HexStringToBytes '48 89 5C 24 00 57 48 83 EC 00 32 DB'
         $prologueMask = Convert-HexStringToBytes 'FF FF FF FF 00 FF FF FF FF 00 FF FF'
-        if (-not [BinaryScannerV3]::MatchMaskedBytes($Bytes, $codeOffset, $prologue, $prologueMask)) {
+        if (-not [BinaryScannerV5]::MatchMaskedBytes($Bytes, $codeOffset, $prologue, $prologueMask)) {
             return $null
         }
 
@@ -3801,7 +3916,7 @@ function Get-X64BlockSlotsPredicateInfo {
 
         $patchOffset = $codeOffset + $prologue.Length
         $originalPatch = Convert-HexStringToBytes '48 8B F9'
-        if ([BinaryScannerV3]::MatchBytes($Bytes, $patchOffset, $originalPatch)) {
+        if ([BinaryScannerV5]::MatchBytes($Bytes, $patchOffset, $originalPatch)) {
             $state = 'Original'
         }
         elseif (($patchOffset + 3) -le $functionEndOffset -and $Bytes[$patchOffset] -eq 0xEB -and $Bytes[$patchOffset + 2] -eq 0x90) {
@@ -3845,7 +3960,7 @@ function Get-X64BlockSlotsPredicateInfo {
         $cursor += 5
 
         $testAl = Convert-HexStringToBytes '84 C0'
-        if (-not [BinaryScannerV3]::MatchBytes($Bytes, $cursor, $testAl)) {
+        if (-not [BinaryScannerV5]::MatchBytes($Bytes, $cursor, $testAl)) {
             return $null
         }
         $cursor += $testAl.Length
@@ -3859,14 +3974,14 @@ function Get-X64BlockSlotsPredicateInfo {
 
         $setTrueOffset = $cursor
         if ($helperToTrue.TargetOffset -ne $setTrueOffset -or
-            -not [BinaryScannerV3]::MatchBytes($Bytes, $setTrueOffset, (Convert-HexStringToBytes 'B3 01'))) {
+            -not [BinaryScannerV5]::MatchBytes($Bytes, $setTrueOffset, (Convert-HexStringToBytes 'B3 01'))) {
             return $null
         }
         $cursor += 2
 
         $returnFalseOffset = $cursor
         if ($gateToFalse.TargetOffset -ne $returnFalseOffset -or $fallbackToFalse.TargetOffset -ne $returnFalseOffset -or
-            -not [BinaryScannerV3]::MatchBytes($Bytes, $returnFalseOffset, (Convert-HexStringToBytes '8A C3'))) {
+            -not [BinaryScannerV5]::MatchBytes($Bytes, $returnFalseOffset, (Convert-HexStringToBytes '8A C3'))) {
             return $null
         }
         $cursor += 2
@@ -3878,7 +3993,7 @@ function Get-X64BlockSlotsPredicateInfo {
 
         $epilogue = Convert-HexStringToBytes '48 8B 5C 24 00 48 83 C4 00 5F C3'
         $epilogueMask = Convert-HexStringToBytes 'FF FF FF FF 00 FF FF FF 00 FF FF'
-        if (-not [BinaryScannerV3]::MatchMaskedBytes($Bytes, $epilogueOffset, $epilogue, $epilogueMask)) {
+        if (-not [BinaryScannerV5]::MatchMaskedBytes($Bytes, $epilogueOffset, $epilogue, $epilogueMask)) {
             return $null
         }
 
@@ -3904,7 +4019,7 @@ function Get-X64BlockSlotsPredicateInfo {
             return $null
         }
         $patchedBytes = [byte[]]@(0xEB, [byte]$jumpDisplacement, 0x90)
-        if ($state -eq 'Patched' -and -not [BinaryScannerV3]::MatchBytes($Bytes, $patchOffset, $patchedBytes)) {
+        if ($state -eq 'Patched' -and -not [BinaryScannerV5]::MatchBytes($Bytes, $patchOffset, $patchedBytes)) {
             return $null
         }
 
@@ -3924,6 +4039,25 @@ function Get-X64BlockSlotsPredicateInfo {
     }
 }
 
+function New-BlockSlotsPatchLocation {
+    param([string]$Architecture, $Match, $EnumValue)
+
+    return [PSCustomObject]@{
+        Architecture   = $Architecture
+        PredicateRva   = $Match.Predicate.PredicateRva
+        FunctionOffset = $Match.Predicate.FunctionOffset
+        FunctionEnd    = $Match.Predicate.FunctionEnd
+        PatchOffset    = $Match.Predicate.PatchOffset
+        ReturnOffset   = $Match.Predicate.ReturnOffset
+        OriginalBytes  = $Match.Predicate.OriginalBytes
+        PatchedBytes   = $Match.Predicate.PatchedBytes
+        State          = $Match.Predicate.State
+        CallerOffset   = $Match.CallerOffset
+        CallerCount    = $Match.CallerCount
+        EnumValue      = $EnumValue
+    }
+}
+
 function Find-X64BlockSlotsBinaryPatchLocation {
     param(
         [byte[]]$Bytes,
@@ -3933,17 +4067,7 @@ function Find-X64BlockSlotsBinaryPatchLocation {
     $context = Get-BinaryPatchContext -PeInfo $PeInfo
     $text = $context.Text
     $runtimeFunctions = $context.RuntimeFunctions
-    $anchor = Get-UniqueBinaryAnchor -Bytes $Bytes -PeInfo $PeInfo -Text 'slot_is_disabled' -NullTerminated
-
-    $anchorRefs = @([BinaryScannerV3]::FindRipLeaRefs(
-        $Bytes,
-        [int]$text.RawPtr,
-        [int]$text.RawSize,
-        [int64]$anchor.Rva,
-        $context.RawPtrs,
-        $context.RawSizes,
-        $context.VirtualAddresses
-    ) | Select-Object -Unique)
+    $anchorRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'slot_is_disabled' | Select-Object -Unique)
     if ($anchorRefs.Count -eq 0) {
         throw 'slot_is_disabled code reference was not found'
     }
@@ -4005,7 +4129,7 @@ function Find-X64BlockSlotsBinaryPatchLocation {
     foreach ($callPattern in $callPatterns) {
         $searchOffset = $textStart
         while ($searchOffset -lt $textEnd) {
-            $callOffset = [BinaryScannerV3]::FindMaskedBytes(
+            $callOffset = [BinaryScannerV5]::FindMaskedBytes(
                 $Bytes,
                 $callPattern.Pattern,
                 $callPattern.Mask,
@@ -4087,20 +4211,7 @@ function Find-X64BlockSlotsBinaryPatchLocation {
     }
 
     $match = @($validatedTargets.Values)[0]
-    return [PSCustomObject]@{
-        Architecture  = 'x64'
-        PredicateRva  = $match.Predicate.PredicateRva
-        FunctionOffset = $match.Predicate.FunctionOffset
-        FunctionEnd   = $match.Predicate.FunctionEnd
-        PatchOffset   = $match.Predicate.PatchOffset
-        ReturnOffset  = $match.Predicate.ReturnOffset
-        OriginalBytes = $match.Predicate.OriginalBytes
-        PatchedBytes  = $match.Predicate.PatchedBytes
-        State         = $match.Predicate.State
-        CallerOffset  = $match.CallerOffset
-        CallerCount   = $match.CallerCount
-        EnumValue     = $match.EnumValue
-    }
+    return New-BlockSlotsPatchLocation 'x64' $match $match.EnumValue
 }
 
 function Get-Arm64BlockSlotsMapperEnumValue {
@@ -4125,14 +4236,8 @@ function Get-Arm64BlockSlotsMapperEnumValue {
     $searchEnd = [Math]::Min([int64]$mapperOffset + 0x80, $mapperEndOffset - 28)
     for ($offset = [int64]$mapperOffset; $offset -le $searchEnd; $offset += 4) {
         $cmp = Read-Arm64Instruction -Bytes $Bytes -Offset $offset
-        $branch = Read-Arm64Instruction -Bytes $Bytes -Offset ($offset + 4)
-        $tableAdr = Read-Arm64Instruction -Bytes $Bytes -Offset ($offset + 8)
-        $load = Read-Arm64Instruction -Bytes $Bytes -Offset ($offset + 12)
-        $baseAdr = Read-Arm64Instruction -Bytes $Bytes -Offset ($offset + 16)
-        $add = Read-Arm64Instruction -Bytes $Bytes -Offset ($offset + 20)
-        $dispatch = Read-Arm64Instruction -Bytes $Bytes -Offset ($offset + 24)
-
         if (($cmp -band [uint32]0xFFC003FFL) -ne [uint32]0x7100005F) { continue }
+        $branch, $tableAdr, $load, $baseAdr, $add, $dispatch = Read-Arm64Instruction $Bytes ($offset + 4) -Count 6
         if (($branch -band [uint32]0xFF00001FL) -ne [uint32]0x54000008) { continue }
         if (($tableAdr -band [uint32]0x9F00001FL) -ne [uint32]0x10000009) { continue }
         if ($load -ne [uint32]0xB8A25928L) { continue }
@@ -4153,14 +4258,23 @@ function Get-Arm64BlockSlotsMapperEnumValue {
     }
 
     $anchorRvas = @{}
+    $lengthFirstRvas = @{}
     foreach ($anchorRef in $AnchorRefs) {
         $anchorRefRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $anchorRef
         if ($null -ne $anchorRefRva) {
             $anchorRvas['{0:X}' -f [int64]$anchorRefRva] = $true
+            # Some switch cases set the string length before loading its address
+            if ($anchorRefRva -ge $MapperStartRva + 4 -and $anchorRefRva + 12 -le $MapperEndRva -and
+                (Read-Arm64Instruction $Bytes ($anchorRef - 4)) -eq [uint32]0xD2800202L -and
+                ((Read-Arm64Instruction $Bytes ($anchorRef + 4)) -band 31) -eq 1 -and
+                ((Read-Arm64Instruction $Bytes ($anchorRef + 8)) -band [uint32]0xFC000000L) -eq 0x14000000) {
+                $lengthFirstRvas['{0:X}' -f ($anchorRefRva - 4)] = $true
+            }
         }
     }
 
     $enumValues = @{}
+    $lengthFirstEnums = @{}
     $dispatcher = $dispatchers[0]
     $tableOffset = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $dispatcher.TableRva
     if ($null -eq $tableOffset) {
@@ -4182,7 +4296,11 @@ function Get-Arm64BlockSlotsMapperEnumValue {
         if ($anchorRvas.ContainsKey(('{0:X}' -f $targetRva))) {
             $enumValues['{0:X}' -f $enumValue] = [uint32]$enumValue
         }
+        elseif ($lengthFirstRvas.ContainsKey(('{0:X}' -f $targetRva))) {
+            $lengthFirstEnums[$enumValue] = [uint32]$enumValue
+        }
     }
+    if ($enumValues.Count -eq 0) { $enumValues = $lengthFirstEnums }
 
     if ($enumValues.Count -ne 1) {
         throw "Expected one ARM64 slot_is_disabled enum value, found $($enumValues.Count)"
@@ -4210,10 +4328,7 @@ function Get-Arm64BlockSlotsPredicateInfo {
             return $null
         }
         $functionOffset = [int64]$functionOffset
-        $instruction = @()
-        for ($relative = 0; $relative -lt 0x54; $relative += 4) {
-            $instruction += Read-Arm64Instruction -Bytes $Bytes -Offset ($functionOffset + $relative)
-        }
+        $instruction = Read-Arm64Instruction $Bytes $functionOffset -Count 21
 
         if ($instruction[0] -ne [uint32]0xF81F0FF3L -or $instruction[1] -ne [uint32]0xA9BF7BFDL -or
             $instruction[2] -ne [uint32]0x910003FDL) {
@@ -4225,10 +4340,10 @@ function Get-Arm64BlockSlotsPredicateInfo {
         $patchOffset = $functionOffset + 0x0C
         $originalBytes = Convert-HexStringToBytes 'F3 03 00 AA'
         $patchedBytes = New-Arm64BranchBytes -InstructionRva ($TargetRva + 0x0C) -TargetRva $returnFalseRva
-        if ([BinaryScannerV3]::MatchBytes($Bytes, [int]$patchOffset, $originalBytes)) {
+        if ([BinaryScannerV5]::MatchBytes($Bytes, [int]$patchOffset, $originalBytes)) {
             $state = 'Original'
         }
-        elseif ([BinaryScannerV3]::MatchBytes($Bytes, [int]$patchOffset, $patchedBytes)) {
+        elseif ([BinaryScannerV5]::MatchBytes($Bytes, [int]$patchOffset, $patchedBytes)) {
             $state = 'Patched'
         }
         else {
@@ -4286,14 +4401,7 @@ function Find-Arm64BlockSlotsBinaryPatchLocation {
     )
 
     $context = Get-BinaryPatchContext -PeInfo $PeInfo
-    $anchor = Get-UniqueBinaryAnchor -Bytes $Bytes -PeInfo $PeInfo -Text 'slot_is_disabled' -NullTerminated
-    $anchorRefs = @([BinaryScannerV3]::FindXrefArm64(
-        $Bytes,
-        [uint64]$anchor.Rva,
-        [uint64]$context.Text.VirtualAddress,
-        [uint32]$context.Text.RawPtr,
-        [uint32]$context.Text.RawSize
-    ) | Select-Object -Unique)
+    $anchorRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'slot_is_disabled')
     if ($anchorRefs.Count -eq 0) {
         throw 'slot_is_disabled ARM64 code reference was not found'
     }
@@ -4323,7 +4431,7 @@ function Find-Arm64BlockSlotsBinaryPatchLocation {
         -MapperEndRva $mapper.EndRva `
         -AnchorRefs $anchorRefs
 
-    $callers = @([BinaryScannerV3]::FindArm64BlockSlotsCallers(
+    $callers = @([BinaryScannerV5]::FindArm64BlockSlotsCallers(
         $Bytes,
         [int]$context.Text.RawPtr,
         [int]$context.Text.RawSize,
@@ -4371,20 +4479,7 @@ function Find-Arm64BlockSlotsBinaryPatchLocation {
     }
 
     $match = @($validatedTargets.Values)[0]
-    return [PSCustomObject]@{
-        Architecture  = 'ARM64'
-        PredicateRva  = $match.Predicate.PredicateRva
-        FunctionOffset = $match.Predicate.FunctionOffset
-        FunctionEnd   = $match.Predicate.FunctionEnd
-        PatchOffset   = $match.Predicate.PatchOffset
-        ReturnOffset  = $match.Predicate.ReturnOffset
-        OriginalBytes = $match.Predicate.OriginalBytes
-        PatchedBytes  = $match.Predicate.PatchedBytes
-        State         = $match.Predicate.State
-        CallerOffset  = $match.CallerOffset
-        CallerCount   = $match.CallerCount
-        EnumValue     = $enumValue
-    }
+    return New-BlockSlotsPatchLocation 'ARM64' $match $enumValue
 }
 
 function Find-BlockSlotsBinaryPatchLocation {
@@ -4417,39 +4512,50 @@ function Invoke-VerifiedBinaryPatch {
 
         $bytes = [System.IO.File]::ReadAllBytes($FilePath)
         $peInfo = Get-PEFileInfo -Bytes $bytes
-        $location = & $Locator $bytes $peInfo
+        $locations = @(& $Locator $bytes $peInfo | Sort-Object PatchOffset)
+        if ($locations.Count -eq 0) { throw "No $PatchName patch locations were found" }
         $requiredProperties = @('Architecture', 'State', 'PatchOffset', 'OriginalBytes', 'PatchedBytes')
-        $missingProperties = @($requiredProperties | Where-Object {
-                $null -eq $location -or $null -eq $location.PSObject.Properties[$_]
-            })
-        if ($missingProperties.Count -ne 0 -or $location.Architecture -ne $peInfo.Architecture) {
-            throw "Unexpected $PatchName locator result"
-        }
-        if ($null -eq $location.PatchedBytes -or $location.PatchedBytes.Length -eq 0 -or
-            $location.PatchOffset -lt 0 -or $location.PatchOffset + $location.PatchedBytes.Length -gt $bytes.Length) {
-            throw "$PatchName patch range is invalid"
-        }
-        if ($DescribeLocation) {
-            & $DescribeLocation $location
+        $previousEnd = -1L
+        foreach ($location in $locations) {
+            $missingProperties = @($requiredProperties | Where-Object {
+                    $null -eq $location -or $null -eq $location.PSObject.Properties[$_]
+                })
+            if ($missingProperties.Count -ne 0 -or $location.Architecture -ne $peInfo.Architecture) {
+                throw "Unexpected $PatchName locator result"
+            }
+            if ($null -eq $location.PatchedBytes -or $location.PatchedBytes.Length -eq 0 -or
+                $location.PatchOffset -lt 0 -or $location.PatchOffset + $location.PatchedBytes.Length -gt $bytes.Length) {
+                throw "$PatchName patch range is invalid"
+            }
+            if ($DescribeLocation) {
+                & $DescribeLocation $location
+            }
+
+            if ($location.State -eq 'Patched') {
+                if (-not [BinaryScannerV5]::MatchBytes($bytes, [int]$location.PatchOffset, $location.PatchedBytes)) {
+                    throw "Unexpected $PatchName patched state"
+                }
+            }
+            elseif ($location.State -ne 'Original' -or
+                $null -eq $location.OriginalBytes -or $location.OriginalBytes.Length -eq 0 -or
+                $location.OriginalBytes.Length -ne $location.PatchedBytes.Length -or
+                -not [BinaryScannerV5]::MatchBytes($bytes, [int]$location.PatchOffset, $location.OriginalBytes)) {
+                throw "Unexpected $PatchName patch state"
+            }
+            if ($location.PatchOffset -lt $previousEnd) { throw "$PatchName patch locations overlap" }
+            $previousEnd = $location.PatchOffset + $location.PatchedBytes.Length
         }
 
-        if ($location.State -eq 'Patched') {
-            if (-not [BinaryScannerV3]::MatchBytes($bytes, [int]$location.PatchOffset, $location.PatchedBytes)) {
-                throw "Unexpected $PatchName patched state"
-            }
-            Write-Verbose ("{0} already patched at offset 0x{1:X}" -f $PatchName, $location.PatchOffset)
+        if (@($locations | Where-Object State -ne 'Patched').Count -eq 0) {
+            Write-Verbose ("{0} already patched at {1} location(s)" -f $PatchName, $locations.Count)
             return $true
-        }
-        if ($location.State -ne 'Original' -or
-            $null -eq $location.OriginalBytes -or $location.OriginalBytes.Length -eq 0 -or
-            $location.OriginalBytes.Length -ne $location.PatchedBytes.Length -or
-            -not [BinaryScannerV3]::MatchBytes($bytes, [int]$location.PatchOffset, $location.OriginalBytes)) {
-            throw "Unexpected $PatchName patch state"
         }
 
         $patchedFileBytes = [byte[]]$bytes.Clone()
-        for ($i = 0; $i -lt $location.PatchedBytes.Length; $i++) {
-            $patchedFileBytes[[int]$location.PatchOffset + $i] = $location.PatchedBytes[$i]
+        foreach ($location in $locations) {
+            for ($i = 0; $i -lt $location.PatchedBytes.Length; $i++) {
+                $patchedFileBytes[[int]$location.PatchOffset + $i] = $location.PatchedBytes[$i]
+            }
         }
 
         try {
@@ -4458,27 +4564,19 @@ function Invoke-VerifiedBinaryPatch {
             if ($writtenBytes.Length -ne $bytes.Length) {
                 throw "$PatchName patch changed file length"
             }
-            if (-not [BinaryScannerV3]::MatchBytes($writtenBytes, 0, $patchedFileBytes)) {
+            if (-not [BinaryScannerV5]::MatchBytes($writtenBytes, 0, $patchedFileBytes)) {
                 throw "$PatchName patch changed unexpected bytes"
-            }
-            $writtenPeInfo = Get-PEFileInfo -Bytes $writtenBytes
-            $writtenLocation = & $Locator $writtenBytes $writtenPeInfo
-            if ($writtenPeInfo.Architecture -ne $peInfo.Architecture -or
-                $writtenLocation.Architecture -ne $location.Architecture -or
-                $writtenLocation.State -ne 'Patched' -or $writtenLocation.PatchOffset -ne $location.PatchOffset -or
-                -not [BinaryScannerV3]::MatchBytes($writtenBytes, [int]$location.PatchOffset, $location.PatchedBytes)) {
-                throw "$PatchName patch verification failed"
             }
         }
         catch {
             $patchError = $_.Exception.Message
             try {
                 $restoredBytes = [System.IO.File]::ReadAllBytes($FilePath)
-                if ($restoredBytes.Length -ne $bytes.Length -or -not [BinaryScannerV3]::MatchBytes($restoredBytes, 0, $bytes)) {
+                if ($restoredBytes.Length -ne $bytes.Length -or -not [BinaryScannerV5]::MatchBytes($restoredBytes, 0, $bytes)) {
                     [System.IO.File]::WriteAllBytes($FilePath, $bytes)
                     $restoredBytes = [System.IO.File]::ReadAllBytes($FilePath)
                 }
-                if ($restoredBytes.Length -ne $bytes.Length -or -not [BinaryScannerV3]::MatchBytes($restoredBytes, 0, $bytes)) {
+                if ($restoredBytes.Length -ne $bytes.Length -or -not [BinaryScannerV5]::MatchBytes($restoredBytes, 0, $bytes)) {
                     throw 'rollback verification failed'
                 }
             }
@@ -4489,10 +4587,13 @@ function Invoke-VerifiedBinaryPatch {
             throw $patchError
         }
 
-        Write-Verbose ("{0} patched at offset 0x{1:X} with {2}" -f
-            $PatchName,
-            $location.PatchOffset,
-            (($location.PatchedBytes | ForEach-Object { $_.ToString('X2') }) -join ' '))
+        foreach ($location in $locations) {
+            $locationName = if ($location.PatchName) { $location.PatchName } else { $PatchName }
+            Write-Verbose ("{0} patched at offset 0x{1:X} with {2}" -f
+                $locationName,
+                $location.PatchOffset,
+                (($location.PatchedBytes | ForEach-Object { $_.ToString('X2') }) -join ' '))
+        }
         return $true
     }
     catch {
@@ -4522,6 +4623,40 @@ function Set-BlockSlotsBinaryPatch {
         }
 }
 
+function Get-SettingKeyReferences {
+    param([byte[]]$Bytes, $PeInfo, $Context, [string]$Key, [switch]$IncludeReusedPages)
+
+    $anchor = Get-UniqueBinaryAnchor -Bytes $Bytes -PeInfo $PeInfo -Text $Key -NullTerminated
+    $text = $Context.Text
+    if ($PeInfo.Architecture -eq 'x64') {
+        return [BinaryScannerV5]::FindRipLeaRefs($Bytes, $text.RawPtr, $text.RawSize, $anchor.Rva,
+            $Context.RawPtrs, $Context.RawSizes, $Context.VirtualAddresses)
+    }
+    $direct = [BinaryScannerV5]::FindXrefArm64($Bytes, $anchor.Rva, $text.VirtualAddress, $text.RawPtr, $text.RawSize)
+    $direct
+    if (-not $IncludeReusedPages) { return }
+
+    # A later call can reuse the string page in a nonvolatile register
+    $bias = $text.VirtualAddress - $text.RawPtr
+    foreach ($ref in $direct) {
+        $add = Read-Arm64Instruction $Bytes ($ref + 4)
+        $register = ($add -shr 5) -band 31
+        if (($add -band 31) -ne 0 -or $register -lt 19 -or $register -gt 28) { continue }
+        $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $Context ($ref + $bias)
+        if ($range.Length -ne 2) { throw "Missing function range for $Key" }
+        $end = $range[1] - $bias
+        $pattern = [BitConverter]::GetBytes($add)
+        $start = $ref + 8
+        while (($next = [BinaryScannerV5]::FindBytes($Bytes, $pattern, $start, ($end - $start))) -ge 0) {
+            $start = $next + 1
+            if (($next -band 3) -or $direct.Contains($next - 4)) { continue }
+            $page = [BinaryScannerV5]::FindArm64ListPlayerOwnerPage($Bytes, $ref, $next)
+            if ($page -lt 0) { throw "Unresolved ARM64 $Key page at offset $('{0:X}' -f $next)" }
+            if ($page -eq $ref) { $next }
+        }
+    }
+}
+
 function Find-X64CrossfadeEnabledBinaryPatchLocation {
     param(
         [byte[]]$Bytes,
@@ -4529,16 +4664,7 @@ function Find-X64CrossfadeEnabledBinaryPatchLocation {
     )
 
     $context = Get-BinaryPatchContext -PeInfo $PeInfo
-    $anchor = Get-UniqueBinaryAnchor -Bytes $Bytes -PeInfo $PeInfo -Text 'crossfade_enabled' -NullTerminated
-    $anchorRefs = @([BinaryScannerV3]::FindRipLeaRefs(
-        $Bytes,
-        [int]$context.Text.RawPtr,
-        [int]$context.Text.RawSize,
-        [int64]$anchor.Rva,
-        $context.RawPtrs,
-        $context.RawSizes,
-        $context.VirtualAddresses
-    ) | Select-Object -Unique)
+    $anchorRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'crossfade_enabled' | Select-Object -Unique)
     if ($anchorRefs.Count -eq 0) {
         throw 'No x64 code reference to crossfade_enabled was found'
     }
@@ -4562,20 +4688,49 @@ function Find-X64CrossfadeEnabledBinaryPatchLocation {
 
     $gateContextPattern = Convert-HexStringToBytes '48 8B 0B 00 00 00 00 00 88 45 00 48 8D 4D 00 E8'
     $gateContextMask = Convert-HexStringToBytes 'FF FF FF 00 00 00 00 00 FF FF 00 FF FF FF 00 FF'
+    $equalizerKey = [Text.Encoding]::ASCII.GetBytes("use_playback_settings_equalizer`0")
+    $equalizerKeyOffset = [BinaryScannerV5]::FindBytes($Bytes, $equalizerKey, 0)
+    $equalizerKeyRva = if ($equalizerKeyOffset -ge 0 -and
+        [BinaryScannerV5]::FindBytes($Bytes, $equalizerKey, $equalizerKeyOffset + 1) -lt 0) {
+        Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $equalizerKeyOffset
+    }
+
+    $twoReadsPattern = Convert-HexStringToBytes '48 8B 0B 00 00 00 00 00 88 45 00 48 8B 0B E8 00 00 00 00 88 45 00'
+    $twoReadsMask = Convert-HexStringToBytes 'FF FF FF 00 00 00 00 00 FF FF 00 FF FF FF FF 00 00 00 00 FF FF 00'
     $hasGateContext = {
         param([int]$Candidate)
 
-        if (-not [BinaryScannerV3]::MatchMaskedBytes($Bytes, $Candidate - 3, $gateContextPattern, $gateContextMask)) {
+        $legacyContext = [BinaryScannerV5]::MatchMaskedBytes($Bytes, $Candidate - 3, $gateContextPattern, $gateContextMask)
+        if (-not $legacyContext -and ($null -eq $equalizerKeyRva -or
+            -not [BinaryScannerV5]::MatchMaskedBytes($Bytes, $Candidate - 3, $twoReadsPattern, $twoReadsMask))) {
             return $false
         }
+        $contextLength = if ($legacyContext) { $gateContextPattern.Length } else { $twoReadsPattern.Length }
         $candidateRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $Candidate
         if ($null -eq $candidateRva) { return $false }
         $callerRange = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $candidateRva
-        return $callerRange.Length -eq 2 -and ([int64]$candidateRva - 3) -ge [int64]$callerRange[0] -and
-            ([int64]$candidateRva + 13) -le [int64]$callerRange[1]
+        if ($callerRange.Length -ne 2 -or ($candidateRva - 3) -lt $callerRange[0] -or
+            ($candidateRva - 3 + $contextLength) -gt $callerRange[1]) { return $false }
+        if ($legacyContext) { return $true }
+
+        # Resolve the second call and look for the equalizer key inside its target function
+        $equalizerCallDelta = 11
+        $equalizerDisplacement = [BitConverter]::ToInt32($Bytes, $Candidate + $equalizerCallDelta + 1)
+        $equalizerRva = $candidateRva + $equalizerCallDelta + 5 + $equalizerDisplacement
+        $equalizerRange = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $equalizerRva
+        if ($equalizerRange.Length -ne 2 -or $equalizerRange[0] -ne $equalizerRva) { return $false }
+        $equalizerOffset = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $equalizerRva
+        $equalizerLength = $equalizerRange[1] - $equalizerRva
+        if ($null -eq $equalizerOffset -or $equalizerOffset + $equalizerLength -gt $textEnd) { return $false }
+
+        return [BinaryScannerV5]::FindRipLeaRefs(
+            $Bytes, [int]$equalizerOffset, [int]$equalizerLength, $equalizerKeyRva,
+            $context.RawPtrs, $context.RawSizes, $context.VirtualAddresses
+        ).Length -gt 0
     }
 
-    $originalCandidates = @([BinaryScannerV3]::FindCrossfadeGateCallsToRva(
+    $textEnd = [int64]$context.Text.RawPtr + [int64]$context.Text.RawSize
+    $originalCandidates = @([BinaryScannerV5]::FindCrossfadeGateCallsToRva(
         $Bytes,
         [int]$context.Text.RawPtr,
         [int]$context.Text.RawSize,
@@ -4587,10 +4742,9 @@ function Find-X64CrossfadeEnabledBinaryPatchLocation {
 
     $patchedBytes = Convert-HexStringToBytes 'B0 01 90 90 90'
     $patchedCandidates = @()
-    $textEnd = [int64]$context.Text.RawPtr + [int64]$context.Text.RawSize
     $searchOffset = [int]$context.Text.RawPtr
     while ($searchOffset -lt $textEnd) {
-        $candidate = [BinaryScannerV3]::FindBytes($Bytes, $patchedBytes, $searchOffset)
+        $candidate = [BinaryScannerV5]::FindBytes($Bytes, $patchedBytes, $searchOffset)
         if ($candidate -lt 0 -or $candidate + 13 -gt $textEnd) { break }
         $searchOffset = $candidate + 1
         if (-not (& $hasGateContext $candidate)) { continue }
@@ -4612,7 +4766,7 @@ function Find-X64CrossfadeEnabledBinaryPatchLocation {
             throw 'x64 crossfade call target is out of range'
         }
         $originalBytes = [byte[]](@(0xE8) + [BitConverter]::GetBytes([int32]$displacement))
-        if (-not [BinaryScannerV3]::MatchBytes($Bytes, [int]$patchOffset, $originalBytes)) {
+        if (-not [BinaryScannerV5]::MatchBytes($Bytes, [int]$patchOffset, $originalBytes)) {
             throw 'Unexpected x64 crossfade call bytes'
         }
         $state = 'Original'
@@ -4634,6 +4788,8 @@ function Find-X64CrossfadeEnabledBinaryPatchLocation {
     }
 }
 
+
+
 function Find-Arm64CrossfadeEnabledBinaryPatchLocation {
     param(
         [byte[]]$Bytes,
@@ -4641,48 +4797,38 @@ function Find-Arm64CrossfadeEnabledBinaryPatchLocation {
     )
 
     $context = Get-BinaryPatchContext -PeInfo $PeInfo
-    $anchor = Get-UniqueBinaryAnchor -Bytes $Bytes -PeInfo $PeInfo -Text 'crossfade_enabled' -NullTerminated
-    $anchorRefs = @([BinaryScannerV3]::FindXrefArm64(
-        $Bytes,
-        [uint64]$anchor.Rva,
-        [uint64]$context.Text.VirtualAddress,
-        [uint32]$context.Text.RawPtr,
-        [uint32]$context.Text.RawSize
-    ) | Select-Object -Unique)
+    $anchorRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'crossfade_enabled')
     if ($anchorRefs.Count -eq 0) {
         throw 'No ARM64 code reference to crossfade_enabled was found'
-    }
-
-    $referenceFunctions = @{}
-    foreach ($anchorRef in $anchorRefs) {
-        $refRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $anchorRef
-        if ($null -eq $refRva) { continue }
-        $range = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $refRva
-        if ($range.Length -ne 2) { continue }
-        $referenceFunctions['{0:X}' -f [int64]$anchorRef] = [PSCustomObject]@{
-            StartRva = [int64]$range[0]
-            EndRva   = [int64]$range[1]
-        }
     }
 
     $patchedBytes = Convert-HexStringToBytes '20 00 80 52'
     $candidates = @{}
     foreach ($anchorRef in $anchorRefs) {
-        $referenceKey = '{0:X}' -f [int64]$anchorRef
-        if (-not $referenceFunctions.ContainsKey($referenceKey)) { continue }
-        $function = $referenceFunctions[$referenceKey]
+        $refRva = Get-PERvaFromOffset $PeInfo.Sections $anchorRef
+        if ($null -eq $refRva) { continue }
+        $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $context $refRva
+        if ($range.Length -ne 2) { continue }
         $addOffset = [int64]$anchorRef + 4
         $addAnchor = Read-Arm64Instruction -Bytes $Bytes -Offset $addOffset
         if (($addAnchor -band [uint32]0xFFC0001FL) -ne [uint32]0x91000003L) { continue }
 
         $movKey = Read-Arm64Instruction -Bytes $Bytes -Offset ($addOffset + 4)
-        $movOwner = Read-Arm64Instruction -Bytes $Bytes -Offset ($addOffset + 8)
-        $movDefault = Read-Arm64Instruction -Bytes $Bytes -Offset ($addOffset + 12)
-        $movResolver = Read-Arm64Instruction -Bytes $Bytes -Offset ($addOffset + 16)
-        $addOtherKey = Read-Arm64Instruction -Bytes $Bytes -Offset ($addOffset + 20)
-        $patchOffset = $addOffset + 24
-        $patchInstruction = Read-Arm64Instruction -Bytes $Bytes -Offset $patchOffset
-        $storeResult = Read-Arm64Instruction -Bytes $Bytes -Offset ($addOffset + 28)
+        if (($movKey -band [uint32]0x9F000000L) -eq [uint32]0x90000000L) {
+            $ownerPage, $addOtherKey, $movKey, $movDefault, $movResolver, $movOwner, $patchInstruction, $ownerReload, $storeResult =
+                Read-Arm64Instruction $Bytes ($addOffset + 4) -Count 9
+            $patchOffset = $addOffset + 28
+            $resultOffset = $addOffset + 36
+            if ((($addOtherKey -shr 5) -band 31) -ne ($ownerPage -band 31) -or
+                ($ownerReload -band [uint32]0xFFC0001FL) -ne
+                    ([uint32]0xF9400000L -bor (($movOwner -shr 16) -band 31))) { continue }
+        }
+        else {
+            $movKey, $movOwner, $movDefault, $movResolver, $addOtherKey, $patchInstruction, $storeResult =
+                Read-Arm64Instruction $Bytes ($addOffset + 4) -Count 7
+            $patchOffset = $addOffset + 24
+            $resultOffset = $addOffset + 28
+        }
 
         if ($movKey -ne [uint32]0xAA0003E2L -or
             ($movOwner -band [uint32]0xFFE0FFFFL) -ne [uint32]0xAA0003E0L -or
@@ -4694,7 +4840,8 @@ function Find-Arm64CrossfadeEnabledBinaryPatchLocation {
         }
 
         $patchRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $patchOffset
-        if ($null -eq $patchRva -or $patchRva -lt $function.StartRva -or $patchRva -ge $function.EndRva) { continue }
+        if ($null -eq $patchRva -or $patchRva -lt $range[0] -or
+            ($patchRva + $resultOffset - $patchOffset + 4) -gt $range[1]) { continue }
         if (($patchInstruction -band [uint32]0xFC000000L) -eq [uint32]0x94000000L) {
             $targetRva = Get-Arm64BranchTargetRva -Instruction $patchInstruction -InstructionRva $patchRva -Kind BL
             $textRvaEnd = [int64]$context.Text.VirtualAddress + [Math]::Max([int64]$context.Text.VirtualSize, [int64]$context.Text.RawSize)
@@ -4710,27 +4857,21 @@ function Find-Arm64CrossfadeEnabledBinaryPatchLocation {
             continue
         }
 
-        $candidates['{0:X}' -f [int64]$patchOffset] = [PSCustomObject]@{
-            FunctionRva  = $function.StartRva
-            PatchOffset   = $patchOffset
-            OriginalBytes = $originalBytes
-            State         = $state
+        $candidates[$patchOffset] = [PSCustomObject]@{
+            Architecture   = 'ARM64'
+            FunctionRva    = $range[0]
+            PatchOffset    = $patchOffset
+            OriginalBytes  = $originalBytes
+            PatchedBytes   = $patchedBytes
+            State          = $state
+            AnchorRefCount = $anchorRefs.Count
         }
     }
 
     if ($candidates.Count -ne 1) {
         throw "Expected one ARM64 crossfade boolean call site, found $($candidates.Count)"
     }
-    $candidate = @($candidates.Values)[0]
-    return [PSCustomObject]@{
-        Architecture  = 'ARM64'
-        FunctionRva   = $candidate.FunctionRva
-        PatchOffset   = $candidate.PatchOffset
-        OriginalBytes = $candidate.OriginalBytes
-        PatchedBytes  = $patchedBytes
-        State         = $candidate.State
-        AnchorRefCount = $anchorRefs.Count
-    }
+    return @($candidates.Values)[0]
 }
 
 function Find-CrossfadeEnabledBinaryPatchLocation {
@@ -4746,10 +4887,411 @@ function Find-CrossfadeEnabledBinaryPatchLocation {
     }
 }
 
+function Find-X64ListPlayerBinaryPatchLocation {
+    param([byte[]]$Bytes, [object]$PeInfo)
+
+    if ($PeInfo.Architecture -ne 'x64') { throw 'ListPlayer locator requires x64' }
+    $context = Get-BinaryPatchContext -PeInfo $PeInfo
+    $ownerBytes = [Text.Encoding]::ASCII.GetBytes("core-list-player`0")
+    $anchorRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'enable_list_player')
+
+    $pattern = Convert-HexStringToBytes (
+        '48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 48 8B F9 ' +
+        '48 8D 2D 00 00 00 00 48 8B CD E8 00 00 00 00 48 8D 35 00 00 00 00 ' +
+        '48 8B D8 48 8B CE E8 00 00 00 00 45 33 C9 48 89 6C 24 20 4C 8D 44 24 20 ' +
+        '48 89 5C 24 28 48 8D 54 24 30 48 89 74 24 30 48 8B CF 48 89 44 24 38 ' +
+        '00 00 00 00 00 48 8B 5C 24 50 48 8B 6C 24 58 48 8B 74 24 60 48 83 C4 40 5F C3'
+    )
+    $mask = [byte[]](@(0xFF) * $pattern.Length)
+    foreach ($span in @(@(0x1A, 4), @(0x22, 4), @(0x29, 4), @(0x34, 4), @(0x5C, 5))) {
+        for ($i = 0; $i -lt $span[1]; $i++) { $mask[$span[0] + $i] = 0 }
+    }
+    $patchedBytes = Convert-HexStringToBytes 'B0 00 90 90 90'
+    $optionalBool = Convert-HexStringToBytes 'FF D7 33 FF 40 38 78 01 74 03 44 8A 30'
+    $returnBool = Convert-HexStringToBytes '41 8A C6 48 8B 4D F8'
+    $candidates = @{}
+    foreach ($reference in $anchorRefs) {
+        $refRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $reference
+        $range = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $refRva
+        if ($range.Length -ne 2 -or $refRva - [int64]$range[0] -ne 0x17 -or
+            [int64]$range[1] - [int64]$range[0] -ne $pattern.Length) { continue }
+        $start = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $range[0]
+        if ($null -eq $start -or -not [BinaryScannerV5]::MatchMaskedBytes($Bytes, $start, $pattern, $mask)) { continue }
+        $ownerRva = [int64]$range[0] + 0x2D + [BitConverter]::ToInt32($Bytes, $start + 0x29)
+        $ownerOffset = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $ownerRva
+        if ($null -eq $ownerOffset -or -not [BinaryScannerV5]::MatchBytes($Bytes, $ownerOffset, $ownerBytes)) { continue }
+
+        # The registration function uses the same strings but does not return a boolean
+        $callers = @([BinaryScannerV5]::FindCrossfadeGateCallsToRva(
+            $Bytes, [int]$context.Text.RawPtr, [int]$context.Text.RawSize, $range[0],
+            $context.RawPtrs, $context.RawSizes, $context.VirtualAddresses
+        ) | Where-Object {
+            $callRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $_
+            $callRange = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $callRva
+            $callRange.Length -eq 2 -and $callRva + 7 -le $callRange[1] -and ($Bytes[$_ + 6] -band 0x38) -eq 0
+        })
+        if ($callers.Count -eq 0) { continue }
+        $offset = $start + 0x5C
+        $originalBytes = $null
+        if ([BinaryScannerV5]::MatchBytes($Bytes, $offset, $patchedBytes)) {
+            $state = 'Patched'
+        }
+        elseif ($Bytes[$offset] -eq 0xE8) {
+            $targetRva = [int64]$range[0] + 0x61 + [BitConverter]::ToInt32($Bytes, $offset + 1)
+            $targetRange = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $targetRva
+            if ($targetRange.Length -ne 2 -or $targetRange[0] -ne $targetRva) { continue }
+            $target = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $targetRva
+            if ($null -eq $target) { continue }
+            $end = $target + $targetRange[1] - $targetRva
+            $optionalOffset = [BinaryScannerV5]::FindBytes($Bytes, $optionalBool, $target)
+            $returnOffset = [BinaryScannerV5]::FindBytes($Bytes, $returnBool, $target)
+            if ($optionalOffset -lt $target -or $optionalOffset + $optionalBool.Length -gt $end -or
+                $returnOffset -lt $optionalOffset -or $returnOffset + $returnBool.Length -gt $end) { continue }
+            $originalBytes = [byte[]]$Bytes[$offset..($offset + 4)]
+            $state = 'Original'
+        }
+        else { continue }
+        $candidates[$offset] = [PSCustomObject]@{
+            Architecture   = 'x64'
+            PatchName      = 'crossfade_enabled.enable_list_player=false'
+            FunctionRva    = [int64]$range[0]
+            PatchOffset    = [int64]$offset
+            OriginalBytes  = $originalBytes
+            PatchedBytes   = $patchedBytes
+            State          = $state
+            AnchorRefCount = $anchorRefs.Count
+        }
+    }
+    if ($candidates.Count -ne 1) { throw "Expected one x64 ListPlayer boolean reader, found $($candidates.Count)" }
+    return @($candidates.Values)[0]
+}
+
+function Find-Arm64ListPlayerBinaryPatchLocations {
+    param([byte[]]$Bytes, [object]$PeInfo)
+
+    $context = Get-BinaryPatchContext -PeInfo $PeInfo
+    $anchorRefs = @(Get-SettingKeyReferences $Bytes $PeInfo $context 'enable_list_player' -IncludeReusedPages)
+    $ownerBytes = [Text.Encoding]::ASCII.GetBytes("core-list-player`0")
+    $patchedBytes = Convert-HexStringToBytes '00 00 80 52'
+    $coveredRefs = @{}
+    $candidates = @{}
+    foreach ($reference in $anchorRefs) {
+        if ($coveredRefs.ContainsKey($reference)) { continue }
+        $refRva = Get-PERvaFromOffset -Sections $PeInfo.Sections -Offset $reference
+        $range = Get-BinaryPatchFunctionRange -Bytes $Bytes -PeInfo $PeInfo -Context $context -Rva $refRva
+        if ($range.Length -ne 2 -or $refRva + 0x44 -gt $range[1]) { continue }
+        $reusedKeyPage = ((Read-Arm64Instruction $Bytes $reference) -band [uint32]0xFFC0001FL) -eq [uint32]0x91000000L
+        $keyAddOffset = if ($reusedKeyPage) { $reference } else { $reference + 4 }
+        $keyAdd = Read-Arm64Instruction $Bytes $keyAddOffset
+        if (($keyAdd -band 31) -ne 0) { continue }
+
+        foreach ($distance in 0x0C, 0x10, 0x14) {
+            $ownerRef = $keyAddOffset + $distance
+            $pageOffset = $ownerRef
+            $ownerAddOffset = $ownerRef + 4
+            $reusedOwnerPage = $anchorRefs -contains ($ownerRef + 8)
+            if ($reusedOwnerPage -or $reusedKeyPage) {
+                $pageOffset = [BinaryScannerV5]::FindArm64ListPlayerOwnerPage($Bytes, ($reference - ($refRva - $range[0])), $ownerRef)
+                if ($pageOffset -lt 0) { continue }
+                $ownerAddOffset = $ownerRef
+            }
+            $ownerRva = Get-InlineSettingStringRva $Bytes $pageOffset ($refRva + $pageOffset - $reference) ARM64
+            if ($null -eq $ownerRva) { continue }
+            $ownerPage = Read-Arm64Instruction $Bytes $pageOffset
+            $ownerAdd = Read-Arm64Instruction $Bytes $ownerAddOffset
+            $ownerOffset = Get-PEOffsetFromRva -Sections $PeInfo.Sections -Rva $ownerRva
+            if ($null -eq $ownerOffset -or -not [BinaryScannerV5]::MatchBytes($Bytes, $ownerOffset, $ownerBytes)) { continue }
+            $saveLength = Read-Arm64Instruction -Bytes $Bytes -Offset ($ownerRef - 4)
+            $lengthRegister = $saveLength -band 31
+            if (($saveLength -band [uint32]0xFFFFFFE0L) -ne [uint32]0xAA0003E0L -or
+                $lengthRegister -lt 19 -or $lengthRegister -gt 28) { continue }
+            $keyLengthTarget = Get-InlineSettingCallTarget $Bytes ($ownerRef - 8) ($refRva + $ownerRef - $reference - 8) ARM64
+            $ownerLengthTarget = Get-InlineSettingCallTarget $Bytes ($ownerAddOffset + 4) ($refRva + $ownerAddOffset + 4 - $reference) ARM64
+            if ($null -eq $keyLengthTarget -or $keyLengthTarget -ne $ownerLengthTarget) { continue }
+
+            $setupOffset = $ownerAddOffset + 8
+            $setup = Read-Arm64Instruction $Bytes $setupOffset -Count 8
+            $reloadRef = $null
+            $reloadedPage = $null
+            $reloadAfterResolver = $anchorRefs -contains ($setupOffset + 8)
+            # Decode the argument order before checking the same six call arguments
+            if ($reusedOwnerPage -or $reloadAfterResolver) {
+                if ($reusedOwnerPage) {
+                    $reloadRef = $setupOffset
+                    $keyArg, $ownerLength, $resolver = $setup[1..3]
+                }
+                else {
+                    $reloadRef = $setupOffset + 8
+                    $ownerLength, $resolver = $setup[0..1]
+                    $keyArg = $setup[3]
+                }
+                $default, $keyLength, $ownerArg = $setup[4..6]
+                $patchOffset = $setupOffset + 28
+            }
+            elseif ($reusedKeyPage -or $setup[0] -eq [uint32]0xAA0003E2L) {
+                if ((($keyAdd -shr 5) -band 31) -notin (19..28)) { continue }
+                $ownerLength, $resolver, $default, $keyLength, $keyArg, $ownerArg = $setup[0..5]
+                if ($reusedKeyPage -and $setup[0] -eq 0x52800005) { $default, $ownerLength, $resolver = $setup[0..2] }
+                $patchOffset = $setupOffset + 24
+            }
+            else {
+                $reloadRef = $setupOffset
+                $keyArg, $reloadedPage, $ownerArg, $ownerLength, $default, $keyLength, $resolver = $setup[1..7]
+                if ($reloadedPage -ne $ownerPage) { continue }
+                $patchOffset = $setupOffset + 32
+            }
+            if ($null -eq $reloadedPage -and ($ownerPage -band 31) -notin (19..28)) { continue }
+            if ($null -ne $reloadRef -and $anchorRefs -notcontains $reloadRef) { continue }
+            if ($keyArg -ne ($keyAdd -bor 3) -or $ownerArg -ne ($ownerAdd -bor 1) -or
+                $default -ne [uint32]0x52800005L -or $ownerLength -ne [uint32]0xAA0003E2L -or
+                $keyLength -ne ([uint32]0xAA0003E4L -bor ($lengthRegister -shl 16))) { continue }
+            $resolverMove = ($resolver -band [uint32]0xFFE0FFFFL) -eq [uint32]0xAA0003E0L
+            $resolverLoad = ($resolver -band [uint32]0xFFFFFC1FL) -eq [uint32]0xF9400000L
+            if (-not $resolverMove -and -not $resolverLoad) { continue }
+            $patchRva = $refRva + $patchOffset - $reference
+            if ($patchRva + 12 -gt $range[1]) { continue }
+            $instruction, $next, $afterNext = Read-Arm64Instruction $Bytes $patchOffset -Count 3
+            $usesBool = ($next -band [uint32]0xFFFFFFE0L) -eq [uint32]0x2A0003E0L -or
+                ($next -band [uint32]0xFFFFFFE0L) -eq [uint32]0x53001C00L -or
+                ($next -band [uint32]0xFFF8001FL) -eq [uint32]0x36000000L -or
+                (($next -band [uint32]0xFFC0001FL) -eq [uint32]0xF9400008L -and
+                    ($afterNext -band [uint32]0xFFFFFFE0L) -eq [uint32]0x53001C00L)
+            if ($reusedOwnerPage -or $reusedKeyPage) {
+                # The batched reader stores W0 in the settings snapshot
+                $storeResult = [uint32]0x39004BA0L
+                $usesBool = $next -eq $storeResult -or ($afterNext -eq $storeResult -and
+                    ($next -band [uint32]0xFFFFFC00L) -eq [uint32]0xF9400000L -and ($next -band 31) -in (19..28))
+                if (-not $usesBool) { continue }
+            }
+            if ($reloadAfterResolver -and $usesBool) { continue }
+            $originalBytes = $null
+            if ($instruction -eq [uint32]0x52800000L -and $usesBool) {
+                $state = 'Patched'
+            }
+            elseif (($instruction -band [uint32]0xFC000000L) -eq [uint32]0x94000000L) {
+                $targetRva = Get-Arm64BranchTargetRva -Instruction $instruction -InstructionRva $patchRva -Kind BL
+                if (-not (Test-InlineSettingAccessor $Bytes $PeInfo $context $targetRva -LegacyListPlayer -Registration:(-not $usesBool))) { continue }
+                $state = 'Original'
+                $originalBytes = [BitConverter]::GetBytes([uint32]$instruction)
+            }
+            else { continue }
+            $coveredRefs[$reference] = $true
+            if ($null -ne $reloadRef) { $coveredRefs[$reloadRef] = $true }
+            if (-not $usesBool) { continue }
+            $candidates[$patchOffset] = [PSCustomObject]@{
+                Architecture   = 'ARM64'
+                PatchName      = 'crossfade_enabled.enable_list_player=false'
+                FunctionRva    = [int64]$range[0]
+                PatchOffset    = [int64]$patchOffset
+                OriginalBytes  = $originalBytes
+                PatchedBytes   = $patchedBytes
+                State          = $state
+                AnchorRefCount = $anchorRefs.Count
+            }
+        }
+    }
+    if ($candidates.Count -eq 0 -or $coveredRefs.Count -ne $anchorRefs.Count) {
+        throw "Unrecognized ARM64 ListPlayer readers: $($coveredRefs.Count)/$($anchorRefs.Count) references resolved"
+    }
+    return $candidates.Values
+}
+
+function Get-InlineSettingCallTarget {
+    param([byte[]]$Bytes, [int]$Offset, [int64]$Rva, [string]$Architecture)
+
+    if ($Architecture -eq 'x64') {
+        if ($Bytes[$Offset] -eq 0xE8) { return $Rva + 5 + [BitConverter]::ToInt32($Bytes, $Offset + 1) }
+        return
+    }
+    $word = Read-Arm64Instruction $Bytes $Offset
+    if (($word -band [uint32]0xFC000000L) -eq [uint32]0x94000000L) { return Get-Arm64BranchTargetRva $word $Rva BL }
+}
+
+function Get-InlineSettingStringRva {
+    param([byte[]]$Bytes, [int]$Offset, [int64]$Rva, [string]$Architecture, [int]$ArmRegister = 0)
+
+    if ($Architecture -eq 'x64') { return $Rva + 7 + [BitConverter]::ToInt32($Bytes, $Offset + 3) }
+    $page = Read-Arm64Instruction $Bytes $Offset
+    $add = Read-Arm64Instruction $Bytes ($Offset + 4)
+    if (($page -band [uint32]0x9F000000L) -ne [uint32]0x90000000L -or
+        ($add -band [uint32]0xFFC0001FL) -ne ([uint32]0x91000000L -bor $ArmRegister) -or
+        (($add -shr 5) -band 31) -ne ($page -band 31)) { return }
+    $immediate = ((($page -shr 5) -band 0x7FFFF) -shl 2) -bor (($page -shr 29) -band 3)
+    return ($Rva -band -4096L) + ((ConvertFrom-Arm64SignedImmediate $immediate 21) * 4096) + (($add -shr 10) -band 0xFFF)
+}
+
+function Get-InlineSettingPatterns {
+    param([string]$Architecture, [bool]$Crossfade)
+
+    if ($Architecture -eq 'ARM64') {
+        $default = if ($Crossfade) { '25008052' } else { '05008052' }
+        $keyLoad = '(?:.{6}[9BDF]0)? (?<KeyAdd>[02468ACE]0.{4}91)'
+        $lengths = '(?<KeyLen>.{6}9[4-7]) .{8} (?:(?<Owner>.{6}[9BDF]0))? (?<OwnerAdd>[02468ACE]0.{4}91) (?<OwnerLen>.{6}9[4-7]) E20300AA'
+        $registerArgs = '(?<KeyArg>.{8}) .{8}'
+        "^$keyLoad (?:.{16})? $lengths .{8} $default .{8} $registerArgs"
+        "^$keyLoad $lengths $default .{8} $registerArgs .{8}"
+        "^$keyLoad $lengths $default .{8} (?<Reload>.{16}) (?<ReloadOwner>.{16}) .{8}"
+        return
+    }
+
+    # Each capture starts at the instruction or stack displacement used by the caller
+    $default = if ($Crossfade) { '41B101' } else { '4533C9' }
+    $keyLen = '(?<KeyLen>E8 .{8})'
+    $ownerLen = '(?<OwnerLen>E8 .{8})'
+    $rcx = '488D0D .{8}'
+    # Decode MOV RCX independently of the frame used for the string views
+    $resolver = '4[89]8B (?: C[8-F] | 0[89ABEF] | 0C24 | (?:4[89ABDEF]|4C24).. | (?:8[89ABDEF]|8C24).{8} )'
+    foreach ($frame in 'rbp', 'rsp') {
+        if ($frame -eq 'rbp') { $ax, $cx, $dx, $bx = '45', '4D', '55', '5D' }
+        else { $ax, $cx, $dx, $bx = '4424', '4C24', '5424', '5C24' }
+        "^$rcx $keyLen 488BD8 (?<Owner>$rcx) $ownerLen (?<Reload>$rcx) " +
+            "4889$cx (?<KeySlot>..) 4889$bx (?<KeySize>..) (?<ReloadOwner>$rcx) " +
+            "4889$cx (?<OwnerSlot>..) 4889$ax (?<OwnerSize>..) $default " +
+            "4C8D$ax \k<KeySlot> 488D$dx \k<OwnerSlot> $resolver"
+    }
+    $key = '4C8D35 .{8}'
+    $keyStore = '4C897424 (?<KeySlot>..)'
+    $keySize = '48895C24 (?<KeySize>..)'
+    $ownerSize = '48894424 (?<OwnerSize>..)'
+    "^$key (?:.{6} 498BCE|498BCE .{12}) $keyLen (?<Owner>488D2D .{8}) 488BD8 488BCD $ownerLen " +
+        "$default $keyStore 4C8D4424 \k<KeySlot> $keySize 488D5424 (?<OwnerSlot>..) 48896C24 \k<OwnerSlot> $resolver $ownerSize"
+    "^$key 498BCE $keyLen 488BD8 (?<Owner>488D35 .{8}) 488BCE $ownerLen $keyStore $keySize " +
+        "48897424 (?<OwnerSlot>..) $ownerSize $default 4C8D4424 \k<KeySlot> 488D5424 \k<OwnerSlot> $resolver"
+}
+
+function Find-InlineSettingCalls {
+    param([byte[]]$Bytes, $PeInfo, $Context, [string]$Key, [string]$Owner, [int64]$WithinFunction = -1)
+
+    $arch = $PeInfo.Architecture
+    $refs = @(Get-SettingKeyReferences $Bytes $PeInfo $Context $Key -IncludeReusedPages:($Key -eq 'enable_list_player'))
+    $ownerBytes = [Text.Encoding]::ASCII.GetBytes("$Owner`0")
+    $enabled = $Key -eq 'crossfade_enabled'
+    $patterns = @(Get-InlineSettingPatterns $arch $enabled | ForEach-Object { [regex]::new($_, 'IgnorePatternWhitespace') })
+    [byte[]]$patchedBytes = if ($arch -eq 'x64') { [byte[]](0xB0, [byte]$enabled, 0x90, 0x90, 0x90) }
+        else { [BitConverter]::GetBytes([uint32](0x52800000 -bor ([int]$enabled -shl 5))) }
+    $covered = @{}
+    foreach ($ref in $refs) {
+        if ($covered.ContainsKey($ref)) { continue }
+        $rva = Get-PERvaFromOffset $PeInfo.Sections $ref
+        $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $Context $rva
+        if ($range.Length -ne 2) { throw "Missing function range for $Key" }
+        if ($WithinFunction -ge 0 -and $WithinFunction -ne $range[0]) { continue }
+        $bias = $rva - $ref
+        $length = [Math]::Min(0x60, $range[1] - $rva)
+        $hex = [BitConverter]::ToString($Bytes, $ref, $length).Replace('-', '')
+        foreach ($pattern in $patterns) {
+            $match = $pattern.Match($hex)
+            if (-not $match.Success) { continue }
+            # Two hex digits represent one byte in the function window
+            $at = @{}
+            foreach ($name in $pattern.GetGroupNames()) {
+                if ($match.Groups[$name].Success) { $at[$name] = [int]($ref + $match.Groups[$name].Index / 2) }
+            }
+            $call = [int]($ref + $match.Length / 2)
+            if ($call + $bias + $patchedBytes.Length -gt $range[1]) { continue }
+            $ownerPage = $at.Owner
+            if ($null -eq $ownerPage) {
+                $ownerPage = [BinaryScannerV5]::FindArm64ListPlayerOwnerPage($Bytes, ($range[0] - $bias), $at.OwnerAdd)
+                if ($ownerPage -lt 0) { continue }
+            }
+            $ownerRva = Get-InlineSettingStringRva $Bytes $ownerPage ($bias + $ownerPage) $arch
+            if ($null -eq $ownerRva) { continue }
+            $ownerOffset = Get-PEOffsetFromRva $PeInfo.Sections $ownerRva
+            if ($null -eq $ownerOffset -or -not [BinaryScannerV5]::MatchBytes($Bytes, $ownerOffset, $ownerBytes)) { continue }
+            if ($at.Reload) {
+                if ($refs -notcontains $at.Reload -or $ownerRva -ne (Get-InlineSettingStringRva $Bytes $at.ReloadOwner ($bias + $at.ReloadOwner) $arch 1)) { continue }
+                if ($arch -eq 'ARM64' -and ((Read-Arm64Instruction $Bytes ($at.Reload + 4)) -band 31) -ne 3) { continue }
+            }
+            if ($at.KeySlot -and ($Bytes[$at.KeySize] -ne ((8 + $Bytes[$at.KeySlot]) -band 255) -or
+                $Bytes[$at.OwnerSize] -ne ((8 + $Bytes[$at.OwnerSlot]) -band 255))) { continue }
+            if ($at.KeyArg -and ((Read-Arm64Instruction $Bytes $at.KeyArg) -ne ((Read-Arm64Instruction $Bytes $at.KeyAdd) -bor 3) -or
+                (Read-Arm64Instruction $Bytes ($at.KeyArg + 4)) -ne ((Read-Arm64Instruction $Bytes $at.OwnerAdd) -bor 1))) { continue }
+            $strlen = Get-InlineSettingCallTarget $Bytes $at.KeyLen ($bias + $at.KeyLen) $arch
+            if ($null -eq $strlen -or $strlen -lt $Context.Text.VirtualAddress -or $strlen -ge $Context.Text.VirtualAddress + $Context.Text.RawSize -or
+                $strlen -ne (Get-InlineSettingCallTarget $Bytes $at.OwnerLen ($bias + $at.OwnerLen) $arch)) { continue }
+            $target = Get-InlineSettingCallTarget $Bytes $call ($bias + $call) $arch
+            if ($null -eq $target -and -not [BinaryScannerV5]::MatchBytes($Bytes, $call, $patchedBytes)) { continue }
+            $covered[$ref] = $true
+            if ($at.Reload) { $covered[$at.Reload] = $true }
+            [PSCustomObject]@{
+                Architecture = $arch
+                FunctionRva = $range[0]
+                AnchorRefCount = $refs.Count
+                TargetRva = $target
+                PatchOffset = $call
+                OriginalBytes = if ($null -ne $target) { [byte[]]$Bytes[$call..($call + $patchedBytes.Length - 1)] } else { $null }
+                PatchedBytes = $patchedBytes
+                State = if ($null -eq $target) { 'Patched' } else { 'Original' }
+                PatchName = if ($Key -eq 'enable_list_player') { 'crossfade_enabled.enable_list_player=false' } else { $Key }
+            }
+            break
+        }
+        if (-not $covered.ContainsKey($ref)) { throw "Unrecognized $arch $Key reference at RVA $('{0:X}' -f $rva)" }
+    }
+}
+
+function Test-InlineSettingAccessor {
+    param([byte[]]$Bytes, $PeInfo, $Context, [int64]$TargetRva, [switch]$Registration, [switch]$LegacyListPlayer)
+
+    $range = Get-BinaryPatchFunctionRange $Bytes $PeInfo $Context $TargetRva
+    if ($range.Length -ne 2 -or $range[0] -ne $TargetRva) { return $false }
+    $start = Get-PEOffsetFromRva $PeInfo.Sections $TargetRva
+    if ($null -eq $start) { return $false }
+    if ($PeInfo.Architecture -eq 'x64') {
+        $hex = if ($Registration) { '48 8B 98 80 00 00 00' } else { 'FF D3 80 78 01 00 74 03 44 8A 30' }
+    }
+    elseif ($LegacyListPlayer -and $Registration) { $hex = '13 41 40 F9 F4 03 05 2A' }
+    else {
+        $hex = if ($Registration) { 'E8 02 40 F9 13 41 40 F9' } else { '80 02 3F D6 08 04 40 39 48 00 00 34 13 00 40 39' }
+    }
+    $pattern = Convert-HexStringToBytes $hex
+    $length = $range[1] - $TargetRva
+    $offset = [BinaryScannerV5]::FindBytes($Bytes, $pattern, $start, $length)
+    if ($offset -lt 0) { return $false }
+    if ($LegacyListPlayer -and -not $Registration) {
+        $returnBool = Convert-HexStringToBytes 'E0 03 13 2A FF 43 01 91'
+        return [BinaryScannerV5]::FindBytes($Bytes, $returnBool, $start, $length) -gt $offset
+    }
+    return $true
+}
+
+function Find-InlineCrossfadePatchLocations {
+    param([byte[]]$Bytes, $PeInfo)
+
+    if ($PeInfo.Architecture -notin 'x64', 'ARM64') { throw "Unsupported crossfade architecture $($PeInfo.Architecture)" }
+    $context = Get-BinaryPatchContext $PeInfo
+    $owner = 'core-playback-setup'
+    $eq = @(Find-InlineSettingCalls $Bytes $PeInfo $context 'use_playback_settings_equalizer' $owner)
+    if ($eq.Count -ne 1 -or $eq[0].State -ne 'Original' -or
+        -not (Test-InlineSettingAccessor $Bytes $PeInfo $context $eq[0].TargetRva)) { throw 'Unrecognized equalizer setting reader' }
+
+    # Only the playback setup reads both settings through the same boolean accessor
+    $readerRva = $eq[0].TargetRva
+    $fade = @(Find-InlineSettingCalls $Bytes $PeInfo $context 'crossfade_enabled' $owner $eq[0].FunctionRva)
+    if ($fade.Count -ne 1 -or ($fade[0].State -ne 'Patched' -and $fade[0].TargetRva -ne $readerRva)) {
+        throw 'Unrecognized playback crossfade reader'
+    }
+
+    $readers = @()
+    $registrations = 0
+    foreach ($site in (Find-InlineSettingCalls $Bytes $PeInfo $context 'enable_list_player' 'core-list-player')) {
+        if ($site.State -eq 'Patched' -or $site.TargetRva -eq $readerRva) { $readers += $site }
+        elseif (Test-InlineSettingAccessor $Bytes $PeInfo $context $site.TargetRva -Registration) { $registrations++ }
+        else { throw 'Unrecognized ListPlayer accessor' }
+    }
+    if ($readers.Count -eq 0 -or $registrations -ne 1) {
+        throw "Expected ListPlayer readers and one registration, found $($readers.Count) and $registrations"
+    }
+    $fade[0]
+    $readers
+}
+
 function Set-CrossfadeEnabledBinaryPatch {
     [CmdletBinding()]
     param (
-        [string]$FilePath
+        [string]$FilePath,
+        [Parameter(Mandatory = $true)]
+        [version]$TargetVersion
     )
 
     return Invoke-VerifiedBinaryPatch `
@@ -4757,12 +5299,22 @@ function Set-CrossfadeEnabledBinaryPatch {
         -PatchName 'crossfade_enabled' `
         -Locator {
             param([byte[]]$Bytes, [object]$PeInfo)
+            if ($TargetVersion -ge [version]'1.3.11') {
+                return Find-InlineCrossfadePatchLocations $Bytes $PeInfo
+            }
             Find-CrossfadeEnabledBinaryPatchLocation -Bytes $Bytes -PeInfo $PeInfo
+            if ($TargetVersion -ge [version]'1.2.98') {
+                switch ($PeInfo.Architecture) {
+                    'x64' { Find-X64ListPlayerBinaryPatchLocation -Bytes $Bytes -PeInfo $PeInfo }
+                    'ARM64' { Find-Arm64ListPlayerBinaryPatchLocations -Bytes $Bytes -PeInfo $PeInfo }
+                }
+            }
         } `
         -DescribeLocation {
             param([object]$Location)
-            Write-Verbose ("crossfade_enabled {0} function RVA 0x{1:X}, references {2}" -f
-                $Location.Architecture, $Location.FunctionRva, $Location.AnchorRefCount)
+            $name = if ($Location.PatchName) { $Location.PatchName } else { 'crossfade_enabled' }
+            Write-Verbose ("{0} {1} function RVA 0x{2:X}, references {3}" -f
+                $name, $Location.Architecture, $Location.FunctionRva, $Location.AnchorRefCount)
         }
 }
 
@@ -4805,6 +5357,7 @@ function Remove-Sign {
         return $false
     }
 }
+
 function Remove-Signature-FromFiles {
     [CmdletBinding()]
     param([string[]]$fileNames)
@@ -4883,11 +5436,367 @@ function Update-ZipEntry {
 }
 
 
-Write-Host ($lang).ModSpoti`n
+function Get-aimodsResources {
+    param([version]$TargetVersion, [string]$DownloadFolder)
 
-Remove-TempDirectory -Directory $tempDirectory 
+    $patches = Get-PatchesJson -LocalPath $CustomPatchesPath
+    if ($patches -isnot [PSCustomObject] -or $patches.others -isnot [PSCustomObject]) {
+        throw 'Failed to load a valid patches.json'
+    }
 
-$xpui_spa_patch = Join-Path (Join-Path $spotifyDirectory 'Apps') 'xpui.spa'
+    $resources = [ordered]@{
+        Patches = $patches
+        Translation = $null
+        CheckVersion = $null
+        Section = $null
+        Goofy = $null
+        LyricsRules = $null
+        LyricsColors = $null
+        Login = $null
+    }
+
+    if ($langCode -eq 'ru' -and $TargetVersion -ge [version]'1.1.92.644') {
+        $translation = Get -Url (Get-Link -e '/patches/Augmented%20translation/ru.json')
+        if ($translation -is [PSCustomObject]) { $resources.Translation = $translation }
+        else { Write-Warning 'Additional Russian translation is unavailable, skipping it' }
+    }
+
+    $needsSection = $podcast_off -or $adsections_off -or ($canvashome_off -and $TargetVersion -gt [version]'1.2.44.405')
+    $optionalFiles = @(
+        @{ Name = 'CheckVersion'; Path = '/js-helper/checkVersion.js'; Enabled = !$sendversion_off },
+        @{ Name = 'Section'; Path = '/js-helper/sectionBlock.js'; Enabled = $needsSection },
+        @{ Name = 'Goofy'; Path = '/js-helper/goofyHistory.js'; Enabled = $urlform_goofy -and $idbox_goofy },
+        @{ Name = 'LyricsRules'; Path = '/css-helper/lyrics-color/rules.css'; Enabled = [bool]$lyrics_stat },
+        @{ Name = 'LyricsColors'; Path = '/css-helper/lyrics-color/colors.css'; Enabled = [bool]$lyrics_stat }
+    )
+    foreach ($file in $optionalFiles) {
+        if (!$file.Enabled) { continue }
+        $content = Get -Url (Get-Link -e $file.Path)
+        if ($content -is [string] -and ![string]::IsNullOrWhiteSpace($content)) {
+            $resources[$file.Name] = $content
+        }
+        else {
+            Write-Warning ("Optional resource is unavailable, skipping it: {0}" -f $file.Path)
+        }
+    }
+    if (!$resources.LyricsRules -or !$resources.LyricsColors) {
+        $resources.LyricsRules = $null
+        $resources.LyricsColors = $null
+    }
+
+    if ($TargetVersion -ge [version]'1.1.87.612' -and $TargetVersion -le [version]'1.2.5.1006') {
+        $loginPath = Join-Path $DownloadFolder 'login.spa'
+        $null = Get -Url (Get-Link -e '/res/login.spa') -OutputPath $loginPath
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = $null
+        try {
+            $archive = [IO.Compression.ZipFile]::OpenRead($loginPath)
+            if ($archive.Entries.Count -eq 0) { throw 'Downloaded login.spa is empty' }
+            foreach ($entry in $archive.Entries) {
+                $stream = $entry.Open()
+                try { $stream.CopyTo([IO.Stream]::Null) }
+                finally { $stream.Dispose() }
+            }
+        }
+        finally {
+            if ($null -ne $archive) { $archive.Dispose() }
+        }
+        $resources.Login = [IO.File]::ReadAllBytes($loginPath)
+    }
+
+    return [PSCustomObject]$resources
+}
+
+function Get-PEFileArchitecture {
+    param([string]$Path)
+
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+    try {
+        $length = $reader.BaseStream.Length
+        if ($length -ge 64) {
+            $reader.BaseStream.Position = 0x3C
+            $pe = [long]$reader.ReadUInt32()
+            if ($pe + 24 -le $length) {
+                $reader.BaseStream.Position = $pe + 6
+                $sections = $reader.ReadUInt16()
+                $reader.BaseStream.Position = $pe + 20
+                $optionalSize = $reader.ReadUInt16()
+                # The parser reads ImageBase even if the declared optional header is shorter
+                $headerEnd = $pe + 24 + [Math]::Max(32, $optionalSize + 40 * $sections)
+                $length = [Math]::Min($length, [Math]::Max(64L, $headerEnd))
+            }
+        }
+        $reader.BaseStream.Position = 0
+        return (Get-PEFileInfo -Bytes ($reader.ReadBytes([int]$length))).Architecture
+    }
+    finally { $reader.Dispose() }
+}
+
+function Test-SpotifyInstall {
+    param([string]$Directory, [version]$ExpectedVersion, [string]$ExpectedArchitecture)
+
+    $requiredFiles = @('Spotify.exe', 'Apps\xpui.spa')
+    if ($ExpectedVersion -ge [version]'1.2.70.253') { $requiredFiles += 'Spotify.dll', 'chrome_elf.dll' }
+    if ($ExpectedVersion -ge [version]'1.2.84.476') { $requiredFiles += 'uninstall.exe' }
+    foreach ($name in $requiredFiles) {
+        $path = Join-Path $Directory $name
+        if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+            throw "Extracted Spotify file is missing or empty: $name"
+        }
+    }
+
+    $executable = Join-Path $Directory 'Spotify.exe'
+    $actualVersion = Get-SpotifyVersionNumber -SpotifyVersion (Get-Item -LiteralPath $executable).VersionInfo.FileVersion
+    if ($actualVersion -ne $ExpectedVersion) {
+        throw "Extracted Spotify version mismatch: expected $ExpectedVersion, got $actualVersion"
+    }
+    $architecture = Get-PEFileArchitecture -Path $executable
+    if ($architecture -ine $ExpectedArchitecture) {
+        throw "Extracted Spotify architecture mismatch: expected $ExpectedArchitecture, got $architecture"
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = $null
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $Directory 'Apps\xpui.spa'))
+        $requiredEntries = @('index.html')
+        if ($null -ne $archive.GetEntry('xpui.js')) {
+            $requiredEntries += 'xpui.js', 'xpui.css'
+        }
+        else {
+            $requiredEntries += 'xpui-snapshot.js', 'xpui-snapshot.css'
+            $snapshots = @('v8_context_snapshot.bin', 'v8_context_snapshot.arm64.bin') | Where-Object {
+                $path = Join-Path $Directory $_
+                (Test-Path -LiteralPath $path -PathType Leaf) -and (Get-Item -LiteralPath $path).Length -gt 0
+            }
+            if (!$snapshots) { throw 'Extracted Spotify V8 snapshot is missing or empty' }
+        }
+        foreach ($name in $requiredEntries) {
+            $entry = $archive.GetEntry($name)
+            if ($null -eq $entry -or $entry.Length -eq 0) { throw "Extracted xpui.spa entry is missing or empty: $name" }
+        }
+        foreach ($entry in $archive.Entries) {
+            $stream = $entry.Open()
+            try { $stream.CopyTo([IO.Stream]::Null) }
+            finally { $stream.Dispose() }
+        }
+    }
+    finally {
+        if ($null -ne $archive) { $archive.Dispose() }
+    }
+}
+
+function Expand-SpotifyInstaller {
+    param([string]$DownloadFolder, [version]$ExpectedVersion, [string]$ExpectedArchitecture)
+
+    $setupExe = Join-Path $DownloadFolder 'SpotifySetup.exe'
+    $destination = Join-Path $DownloadFolder 'client'
+    $process = $null
+    try {
+        $process = Start-Process -FilePath $setupExe -ArgumentList ('/extract "{0}"' -f $destination) `
+            -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+        if ($process.ExitCode -ne 0) { throw "Spotify extraction failed with exit code $($process.ExitCode)" }
+    }
+    catch {
+        $_.Exception.Data['InstallerPath'] = $setupExe
+        $_.Exception.Data['InstallerCommand'] = ('Extract Spotify {0} ({1}): "{2}" /extract "{3}"' -f
+            $ExpectedVersion, $ExpectedArchitecture, $setupExe, $destination)
+        throw
+    }
+    finally {
+        if ($null -ne $process) { $process.Dispose() }
+    }
+    Test-SpotifyInstall -Directory $destination -ExpectedVersion $ExpectedVersion -ExpectedArchitecture $ExpectedArchitecture
+    return $destination
+}
+
+function Write-SpotifyInstallFailure {
+    param([System.Exception]$Exception, [string]$Step)
+
+    Write-Warning $Exception.Message
+    $cause = $Exception.GetBaseException()
+    if ($cause -is [ComponentModel.Win32Exception]) {
+        Write-Warning ("Win32 error: {0}" -f $cause.NativeErrorCode)
+    }
+
+    $installerPath = $Exception.Data['InstallerPath']
+    if (!$installerPath) {
+        Write-Warning ("Step: {0}" -f $Step)
+        return
+    }
+
+    Write-Warning $Exception.Data['InstallerCommand']
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($installerPath)
+        $hash = Get-FileHash -InputStream $stream -Algorithm SHA256 -ErrorAction Stop
+        Write-Warning ("Installer: {0} bytes, SHA-256: {1}" -f $stream.Length, $hash.Hash)
+    }
+    catch {
+        Write-Warning ("Could not read installer for SHA-256: {0}" -f $_.Exception.GetBaseException().Message)
+    }
+    finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+}
+
+function Register-SpotifyInstall {
+    param([string]$Directory, [version]$InstalledVersion)
+
+    $executable = Join-Path $Directory 'Spotify.exe'
+    $uninstallCommand = if ($InstalledVersion -ge [version]'1.2.84.476') {
+        '"{0}"' -f (Join-Path $Directory 'uninstall.exe')
+    }
+    else { '"{0}" /uninstall' -f $executable }
+    $registryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Spotify'
+    if (!(Test-Path -LiteralPath $registryPath)) {
+        $null = New-Item -Path $registryPath -Force -ErrorAction Stop
+    }
+    $values = @{
+        DisplayName = 'Spotify'
+        DisplayVersion = $InstalledVersion.ToString()
+        DisplayIcon = '"{0}",0' -f $executable
+        Publisher = 'Spotify AB'
+        UninstallString = $uninstallCommand
+        URLInfoAbout = 'https://www.spotify.com'
+    }
+    foreach ($name in $values.Keys) {
+        $null = New-ItemProperty -LiteralPath $registryPath -Name $name -Value $values[$name] -PropertyType String -Force -ErrorAction Stop
+    }
+}
+
+$stageStatus = $null
+$installStep = 'Create temporary directory'
+try {
+    $tempDirectory = Join-Path ([IO.Path]::GetTempPath()) ('aimods_Temp-' + [Guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $tempDirectory -ErrorAction Stop
+    $installStep = 'Load aimods resources'
+    $resources = Get-aimodsResources -TargetVersion ([version]$offline) -DownloadFolder $tempDirectory
+    $webjson = $resources.Patches
+    $webjsonru = $resources.Translation
+    $ru = $null -ne $webjsonru
+
+    if ($installSpotify) {
+        $installStep = $lang.DownSpoti
+        $stageStatus = Start-ConsoleStage -Message $lang.DownSpoti -Version $online
+        $architecture = Get-SpotifyInstallerArchitecture -SystemArchitecture $systemArchitecture `
+            -SpotifyVersion ([version]$online) -LastX86SupportedVersion $last_x86
+        downloadSp -DownloadFolder $tempDirectory
+        Stop-ConsoleStage
+        Write-Host
+    }
+
+    # Store detection runs before /extract in the Spotify installer
+    if ($uninstallStoreSpotify) {
+        $installStep = if ($confirm_uninstall_ms_spoti) { $lang.MsSpoti3 } else { $lang.MsSpoti4 }
+        Kill-Spotify
+        $previousProgressPreference = $ProgressPreference
+        try {
+            $ProgressPreference = 'SilentlyContinue'
+            $stageStatus = Start-ConsoleStage -Message ([string]$installStep).TrimEnd('.', [char]0x2026)
+            Write-Host
+            Get-AppxPackage -Name SpotifyAB.SpotifyMusic | Remove-AppxPackage -ErrorAction Stop
+        }
+        finally {
+            Stop-ConsoleStage
+            $ProgressPreference = $previousProgressPreference
+        }
+    }
+
+    if ($installSpotify) {
+        $installStep = 'Extract and verify Spotify files'
+        $stageStatus = Start-ConsoleStage -Message $lang.InstallSpoti
+        $preparedClient = Expand-SpotifyInstaller -DownloadFolder $tempDirectory `
+            -ExpectedVersion ([version]$online) -ExpectedArchitecture $architecture
+        Write-Host
+    }
+
+    if (!$uninstallStoreSpotify) {
+        $installStep = 'Stop Spotify'
+        Kill-Spotify
+    }
+
+    if ($installSpotify) {
+        $installStep = 'Unlock Spotify update folder'
+        $null = Unlock-Folder
+        if ($uninstallSpotify) {
+            $installStep = $lang.DelSpotify
+            if ($stageStatus) { $stageStatus.Pause() }
+            $installStatus = $stageStatus
+            $stageStatus = $null
+            try {
+                $stageStatus = Start-ConsoleStage -Message ([string]$lang.DelSpotify).TrimEnd('.', [char]0x2026)
+                Write-Host
+                Invoke-SpotifyUninstall -InstalledVersion $installedVersion
+            }
+            finally {
+                Stop-ConsoleStage
+                $stageStatus = $installStatus
+            }
+            if ($stageStatus) { $stageStatus.Resume() }
+        }
+        $installStep = "Replace Spotify files in $spotifyDirectory"
+        $destination = [IO.Path]::GetFullPath($spotifyDirectory)
+        $destinationPrefix = $destination.TrimEnd('\') + '\'
+        if (Test-Path -LiteralPath $destination) {
+            foreach ($item in Get-ChildItem -LiteralPath $destination -Force -ErrorAction Stop) {
+                if ($item.Name -in @('Users', 'prefs')) { continue }
+                if (!$item.FullName.StartsWith($destinationPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Unexpected Spotify cleanup path: $($item.FullName)"
+                }
+                Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+            }
+        }
+        else { $null = New-Item -ItemType Directory -Path $destination -ErrorAction Stop }
+        $preparedPrefix = [IO.Path]::GetFullPath($preparedClient).TrimEnd('\') + '\'
+        foreach ($item in Get-ChildItem -LiteralPath $preparedClient -Force -ErrorAction Stop) {
+            if (!$item.FullName.StartsWith($preparedPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Unexpected Spotify staging path: $($item.FullName)"
+            }
+            if (!$uninstallSpotify -and $item.Name -in @('Users', 'prefs') -and
+                (Test-Path -LiteralPath (Join-Path $destination $item.Name))) { continue }
+            Move-Item -LiteralPath $item.FullName -Destination $destination -Force -ErrorAction Stop
+        }
+        $offline = (Get-Item -LiteralPath $spotifyExecutable -ErrorAction Stop).VersionInfo.FileVersion
+        $installStep = 'Register Spotify installation'
+        Register-SpotifyInstall -Directory $destination -InstalledVersion ([version]$offline)
+        Stop-ConsoleStage
+    }
+
+    if ($installSpotify -and $not_block_update -and (Test-Path -LiteralPath $exe_bak)) {
+        $installStep = "Restore Spotify executable from $exe_bak"
+        $offline_bak = (Get-Item -LiteralPath $exe_bak -ErrorAction Stop).VersionInfo.FileVersion
+        if ($offline -eq $offline_bak) {
+            Remove-Item -LiteralPath $spotifyExecutable -Force -ErrorAction Stop
+            Rename-Item -LiteralPath $exe_bak -NewName $spotifyExecutable -ErrorAction Stop
+        }
+    }
+}
+catch {
+    Stop-ConsoleStage
+    Write-SpotifyInstallFailure -Exception $_.Exception -Step $installStep
+    Stop-Script
+}
+finally {
+    Stop-ConsoleStage
+    Remove-TempDirectory -Directory $tempDirectory
+    $tempDirectory = $null
+}
+
+if ($no_shortcut) {
+    try {
+        $desktop_folder = DesktopFolder
+        if (-not $desktop_folder) { throw 'Desktop folder was not found' }
+        $desktopShortcut = Join-Path $desktop_folder 'Spotify.lnk'
+        if (Test-Path -LiteralPath $desktopShortcut -ErrorAction Stop) {
+            Remove-Item -LiteralPath $desktopShortcut -Force -ErrorAction Stop
+        }
+    }
+    catch {
+        Write-Warning ("Desktop shortcut removal failed: {0}" -f $_.Exception.Message) -WarningAction Continue
+    }
+}
+
 $xpui_js_patch = Join-Path (Join-Path (Join-Path $spotifyDirectory 'Apps') 'xpui') 'xpui.js'
 $test_spa = Test-Path -Path $xpui_spa_patch
 $test_js = Test-Path -Path $xpui_js_patch
@@ -4898,458 +5807,477 @@ if ($test_spa -and $test_js) {
     Stop-Script
 }
 
+if ($test_js) {
 
-if (!($test_js) -and !($test_spa)) { 
+    do {
+        $ch = Read-Host -Prompt ($lang).Spicetify
+        Write-Host
+        if (!($ch -eq 'n' -or $ch -eq 'y')) { incorrectValue }
+    }
+    while ($ch -notmatch '^y$|^n$')
+
+    if ($ch -eq 'y') {
+        $Url = "https://telegra.ph/aimods-FAQ-09-19#Can-I-use-aimods-and-Spicetify-together?"
+        Start-Process $Url
+    }
+
+    Stop-Script
+}
+
+if (!($test_js) -and !($test_spa)) {
     Write-Host "xpui.spa not found, reinstall Spotify"
     Stop-Script
 }
 
-if ($test_spa) {
-    
-    Add-Type -Assembly 'System.IO.Compression.FileSystem'
-    
-    # Check for the presence of xpui.js in the xpui.spa archive
+$stageStatus = Start-ConsoleStage -Message ([string]$lang.ModSpoti).TrimEnd('.', [char]0x2026)
+Write-Host
+try {
+    if ($test_spa) {
 
-    $archive_spa = $null
-    $xpuiJsEntry = $null
-    $v8_snapshot = $null
-    $archiveError = $null
+        Add-Type -Assembly 'System.IO.Compression.FileSystem'
 
-    try {
-        $archive_spa = [System.IO.Compression.ZipFile]::OpenRead($xpui_spa_patch)
-        $xpuiJsEntry = $archive_spa.GetEntry('xpui.js')
-        $xpuiSnapshotEntry = $archive_spa.GetEntry('xpui-snapshot.js')
+        # Check for the presence of xpui.js in the xpui.spa archive
 
-        if (($null -eq $xpuiJsEntry) -and ($null -ne $xpuiSnapshotEntry)) {
-        
-            $snapshot_x64 = Join-Path $spotifyDirectory 'v8_context_snapshot.bin'
-            $snapshot_arm64 = Join-Path $spotifyDirectory 'v8_context_snapshot.arm64.bin'
-
-            $v8_snapshot = switch ($true) {
-                { Test-Path $snapshot_x64 } { $snapshot_x64; break }
-                { Test-Path $snapshot_arm64 } { $snapshot_arm64; break }
-                default { $null }
-            }
-
-            if ($v8_snapshot) {
-                $modules = Extract-WebpackModules -InputFile $v8_snapshot
-
-                $archive_spa.Dispose()
-                $archive_spa = [System.IO.Compression.ZipFile]::Open($xpui_spa_patch, [System.IO.Compression.ZipArchiveMode]::Update)
-
-                Update-ZipEntry -archive $archive_spa -entryName 'xpui-snapshot.js' -prepend $modules -newEntryName 'xpui.js' -Verbose:$VerbosePreference
-            
-                Update-ZipEntry -archive $archive_spa -entryName 'xpui-snapshot.css' -newEntryName 'xpui.css' -Verbose:$VerbosePreference
-            
-                Update-ZipEntry -archive $archive_spa -entryName 'index.html' -contentTransform {
-                    param($c)
-                    $c = $c -replace 'xpui-snapshot.js', 'xpui.js'
-                    $c = $c -replace 'xpui-snapshot.css', 'xpui.css'
-                    return $c
-                } -Verbose:$VerbosePreference
-            }
-            
-        }
-    }
-    catch {
-        $archiveError = $_.Exception
-    }
-    finally {
-        if ($null -ne $archive_spa) {
-            $archive_spa.Dispose()
-        }
-    }
-
-    if ($archiveError) {
-        Stop-BrokenSpotifyFiles -Details "Error: $($archiveError.Message)"
-    }
-
-    if (-not $v8_snapshot -and $null -eq $xpuiJsEntry) {
-        Write-Warning "v8_context_snapshot file not found, cannot create xpui.js"
-        Stop-Script
-    }
-
-    $bak_spa = Join-Path (Join-Path $spotifyDirectory 'Apps') 'xpui.bak'
-    $test_bak_spa = Test-Path -Path $bak_spa
-
-    # Make a backup copy of xpui.spa if it is original
-    $zip = $null
-    $reader = $null
-
-    try {
-        $zip = [System.IO.Compression.ZipFile]::Open($xpui_spa_patch, 'update')
-        $entry = $zip.GetEntry('xpui.js')
-        if ($null -eq $entry) { throw "Archive entry not found: xpui.js" }
-
-        $reader = New-Object System.IO.StreamReader($entry.Open())
-        $patched_by_aimods = $reader.ReadToEnd()
-    }
-    catch {
-        Stop-BrokenSpotifyFiles -Details "Error: $($_.Exception.Message)"
-    }
-    finally {
-        if ($null -ne $reader) { $reader.Dispose() }
-        if ($null -ne $zip) { $zip.Dispose() }
-    }
-
-
-    if ($offline -ge [version]'1.2.70.253') {
-
-        $spotify_binary_bak = $dll_bak
-        $spotify_binary = $spotifyDll
-    }
-    else {
-        $spotify_binary_bak = $exe_bak
-        $spotify_binary = $spotifyExecutable
-    }
-
-    If ($patched_by_aimods -match 'patched by Aimods') {
-        if ($test_bak_spa) {
-            Remove-Item $xpui_spa_patch -Recurse -Force
-            Rename-Item $bak_spa $xpui_spa_patch
-
-            if (Test-Path -Path $spotify_binary_bak) {
-                Remove-Item $spotify_binary -Recurse -Force
-                Rename-Item $spotify_binary_bak $spotify_binary
-            }
-            if ($spotify_binary_bak -eq $dll_bak) {
-
-                if (Test-Path -Path $exe_bak) {
-                    Remove-Item $spotifyExecutable -Recurse -Force
-                    Rename-Item $exe_bak $spotifyExecutable
-                }
-                else {
-                    $binary_exe_bak = [System.IO.Path]::GetFileName($exe_bak)
-                    Write-Warning ("Backup copy {0} not found. Please reinstall Spotify and run SimpleSpotify again" -f $binary_exe_bak)
-                    if (-not $no_pause) { Pause }
-                    Exit
-                }
-
-                if (Test-Path -Path $chrome_elf_bak) {
-                    Remove-Item $chrome_elf -Recurse -Force
-                    Rename-Item $chrome_elf_bak $chrome_elf
-                }
-                else {
-                    $binary_chrome_elf_bak = [System.IO.Path]::GetFileName($chrome_elf_bak)
-                    Write-Warning ("Backup copy {0} not found. Please reinstall Spotify and run SimpleSpotify again" -f $binary_chrome_elf_bak)
-                    if (-not $no_pause) { Pause }
-                    Exit
-                }
-
-            }
-        }
-        else {
-            Write-Host ($lang).NoRestore`n
-            if (-not $no_pause) { Pause }
-            Exit
-        }
-
-    }
-    Copy-Item $xpui_spa_patch $bak_spa
-
-    if ($spotify_binary_bak -eq $dll_bak) {
-        Copy-Item $spotifyExecutable $exe_bak
-        Copy-Item $chrome_elf $chrome_elf_bak
-
-    }
-
-    # Remove all languages except En and Ru from xpui.spa
-    if ($ru) {
-        $null = [Reflection.Assembly]::LoadWithPartialName('System.IO.Compression')
-        $stream = $null
-        $zip_xpui = $null
+        $archive_spa = $null
+        $xpuiJsEntry = $null
+        $v8_snapshot = $null
+        $archiveError = $null
 
         try {
-            $stream = New-Object IO.FileStream($xpui_spa_patch, [IO.FileMode]::Open)
-            $mode = [IO.Compression.ZipArchiveMode]::Update
-            $zip_xpui = New-Object IO.Compression.ZipArchive($stream, $mode)
+            $archive_spa = [System.IO.Compression.ZipFile]::OpenRead($xpui_spa_patch)
+            $xpuiJsEntry = $archive_spa.GetEntry('xpui.js')
+            $xpuiSnapshotEntry = $archive_spa.GetEntry('xpui-snapshot.js')
 
-            ($zip_xpui.Entries | Where-Object { $_.FullName -match "i18n" -and $_.FullName -inotmatch "(ru|en.json|longest)" }) | foreach { $_.Delete() }
+            if (($null -eq $xpuiJsEntry) -and ($null -ne $xpuiSnapshotEntry)) {
+
+                $snapshot_x64 = Join-Path $spotifyDirectory 'v8_context_snapshot.bin'
+                $snapshot_arm64 = Join-Path $spotifyDirectory 'v8_context_snapshot.arm64.bin'
+
+                $v8_snapshot = switch ($true) {
+                    { Test-Path $snapshot_x64 } { $snapshot_x64; break }
+                    { Test-Path $snapshot_arm64 } { $snapshot_arm64; break }
+                    default { $null }
+                }
+
+                if ($v8_snapshot) {
+                    $modules = Extract-WebpackModules -InputFile $v8_snapshot
+
+                    $archive_spa.Dispose()
+                    $archive_spa = [System.IO.Compression.ZipFile]::Open($xpui_spa_patch, [System.IO.Compression.ZipArchiveMode]::Update)
+
+                    Update-ZipEntry -archive $archive_spa -entryName 'xpui-snapshot.js' -prepend $modules -newEntryName 'xpui.js' -Verbose:$VerbosePreference
+
+                    Update-ZipEntry -archive $archive_spa -entryName 'xpui-snapshot.css' -newEntryName 'xpui.css' -Verbose:$VerbosePreference
+
+                    Update-ZipEntry -archive $archive_spa -entryName 'index.html' -contentTransform {
+                        param($c)
+                        $c = $c -replace 'xpui-snapshot.js', 'xpui.js'
+                        $c = $c -replace 'xpui-snapshot.css', 'xpui.css'
+                        return $c
+                    } -Verbose:$VerbosePreference
+                }
+
+            }
+        }
+        catch {
+            $archiveError = $_.Exception
+        }
+        finally {
+            if ($null -ne $archive_spa) {
+                $archive_spa.Dispose()
+            }
+        }
+
+        if ($archiveError) {
+            Stop-BrokenSpotifyFiles -Details "Error: $($archiveError.Message)"
+        }
+
+        if (-not $v8_snapshot -and $null -eq $xpuiJsEntry) {
+            Write-Warning "v8_context_snapshot file not found, cannot create xpui.js"
+            Stop-Script
+        }
+
+        $bak_spa = Join-Path (Join-Path $spotifyDirectory 'Apps') 'xpui.bak'
+        $test_bak_spa = Test-Path -Path $bak_spa
+
+        # Make a backup copy of xpui.spa if it is original
+        $zip = $null
+        $reader = $null
+
+        try {
+            $zip = [System.IO.Compression.ZipFile]::Open($xpui_spa_patch, 'update')
+            $entry = $zip.GetEntry('xpui.js')
+            if ($null -eq $entry) { throw "Archive entry not found: xpui.js" }
+
+            $reader = New-Object System.IO.StreamReader($entry.Open())
+            $patched_by_aimods = $reader.ReadToEnd()
         }
         catch {
             Stop-BrokenSpotifyFiles -Details "Error: $($_.Exception.Message)"
         }
         finally {
-            if ($null -ne $zip_xpui) { $zip_xpui.Dispose() }
-            if ($null -ne $stream) { $stream.Dispose() }
+            if ($null -ne $reader) { $reader.Dispose() }
+            if ($null -ne $zip) { $zip.Dispose() }
         }
-    }
 
-    # Full screen mode activation and removing "Upgrade to premium" menu, upgrade button, disabling a playlist sponsor
-    if (!($premium)) {
-        extract -counts 'one' -method 'zip' -name 'xpui.js' -helper 'OffadsonFullscreen'
-    }
 
-    # Forced exp
-    extract -counts 'one' -method 'zip' -name 'xpui.js' -helper 'ForcedExp' -add $webjson.others.byaimods.add
+        if ($offline -ge [version]'1.2.70.253') {
 
-    # Send new versions
-    if (!($sendversion_off)) {
-        $checkVersion = Get -Url (Get-Link -e "/js-helper/checkVersion.js")
-
-        if ($checkVersion -ne $null) {
-            injection -p $xpui_spa_patch -f "aimods-helper" -n "checkVersion.js" -c $checkVersion
+            $spotify_binary_bak = $dll_bak
+            $spotify_binary = $spotifyDll
         }
-    }
+        else {
+            $spotify_binary_bak = $exe_bak
+            $spotify_binary = $spotifyExecutable
+        }
 
-    # Hiding Ad-like sections or turn off podcasts from the homepage
-    if ($podcast_off -or $adsections_off -or $canvashome_off) {
+        If ($patched_by_aimods -match 'patched by aimods') {
+            if ($test_bak_spa) {
+                Remove-Item $xpui_spa_patch -Recurse -Force
+                Rename-Item $bak_spa $xpui_spa_patch
 
-        $section = Get -Url (Get-Link -e "/js-helper/sectionBlock.js")
-        
-        if ($section -ne $null) {
+                if (Test-Path -Path $spotify_binary_bak) {
+                    Remove-Item $spotify_binary -Recurse -Force
+                    Rename-Item $spotify_binary_bak $spotify_binary
+                }
+                if ($spotify_binary_bak -eq $dll_bak) {
 
-            $calltype = switch ($true) {
-                ($podcast_off -and $adsections_off -and $canvashome_off) { "'all'"; break }
-                ($podcast_off -and $adsections_off) { "['podcast', 'section']"; break }
-                ($podcast_off -and $canvashome_off) { "['podcast', 'canvas']"; break }
-                ($adsections_off -and $canvashome_off) { "['section', 'canvas']"; break }
-                $podcast_off { "'podcast'"; break }
-                $adsections_off { "'section'"; break }
-                $canvashome_off { "'canvas'"; break }
-                default { $null } 
+                    if (Test-Path -Path $exe_bak) {
+                        Remove-Item $spotifyExecutable -Recurse -Force
+                        Rename-Item $exe_bak $spotifyExecutable
+                    }
+                    else {
+                        $binary_exe_bak = [System.IO.Path]::GetFileName($exe_bak)
+                        Write-Warning ("Backup copy {0} not found. Please reinstall Spotify and run aimods again" -f $binary_exe_bak)
+                        if (-not $no_pause) { Stop-ConsoleStage; Pause }
+                        Exit
+                    }
+
+                    if (Test-Path -Path $chrome_elf_bak) {
+                        Remove-Item $chrome_elf -Recurse -Force
+                        Rename-Item $chrome_elf_bak $chrome_elf
+                    }
+                    else {
+                        $binary_chrome_elf_bak = [System.IO.Path]::GetFileName($chrome_elf_bak)
+                        Write-Warning ("Backup copy {0} not found. Please reinstall Spotify and run aimods again" -f $binary_chrome_elf_bak)
+                        if (-not $no_pause) { Stop-ConsoleStage; Pause }
+                        Exit
+                    }
+
+                }
+            }
+            else {
+                Write-Host ($lang).NoRestore`n
+                if (-not $no_pause) { Stop-ConsoleStage; Pause }
+                Exit
             }
 
-            if (!($calltype -eq "'canvas'" -and [version]$offline -le [version]"1.2.44.405")) {
-                $section = $section -replace "sectionBlock\(data, ''\)", "sectionBlock(data, $calltype)"
-                injection -p $xpui_spa_patch -f "aimods-helper" -n "sectionBlock.js" -c $section
+        }
+        Copy-Item $xpui_spa_patch $bak_spa
+
+        if ($spotify_binary_bak -eq $dll_bak) {
+            Copy-Item $spotifyExecutable $exe_bak
+            Copy-Item $chrome_elf $chrome_elf_bak
+
+        }
+
+        # Remove all languages except En and Ru from xpui.spa
+        if ($ru) {
+            $null = [Reflection.Assembly]::LoadWithPartialName('System.IO.Compression')
+            $stream = $null
+            $zip_xpui = $null
+
+            try {
+                $stream = New-Object IO.FileStream($xpui_spa_patch, [IO.FileMode]::Open)
+                $mode = [IO.Compression.ZipArchiveMode]::Update
+                $zip_xpui = New-Object IO.Compression.ZipArchive($stream, $mode)
+
+                ($zip_xpui.Entries | Where-Object { $_.FullName -match "i18n" -and $_.FullName -inotmatch "(ru|en.json|longest)" }) | foreach { $_.Delete() }
+            }
+            catch {
+                Stop-BrokenSpotifyFiles -Details "Error: $($_.Exception.Message)"
+            }
+            finally {
+                if ($null -ne $zip_xpui) { $zip_xpui.Dispose() }
+                if ($null -ne $stream) { $stream.Dispose() }
             }
         }
 
-    }
-	
-    # goofy History
-    if ($urlform_goofy -and $idbox_goofy) {
+        # Full screen mode activation and removing "Upgrade to premium" menu, upgrade button, disabling a playlist sponsor
+        if (!($premium)) {
+            extract -counts 'one' -method 'zip' -name 'xpui.js' -helper 'OffadsonFullscreen'
+        }
 
-        $goofy = Get -Url (Get-Link -e "/js-helper/goofyHistory.js")
-        
-        if ($goofy -ne $null) {
+        # Forced exp
+        extract -counts 'one' -method 'zip' -name 'xpui.js' -helper 'ForcedExp' -add $webjson.others.byaimods.add
 
-            injection -p $xpui_spa_patch -f "aimods-helper" -n "goofyHistory.js" -c $goofy
+        # Send new versions
+        if (!($sendversion_off)) {
+            $checkVersion = $resources.CheckVersion
+
+            if ($checkVersion -ne $null) {
+                injection -p $xpui_spa_patch -f "aimods-helper" -n "checkVersion.js" -c $checkVersion
+            }
+        }
+
+        # Hiding Ad-like sections or turn off podcasts from the homepage
+        if ($podcast_off -or $adsections_off -or $canvashome_off) {
+
+            $section = $resources.Section
+
+            if ($section -ne $null) {
+
+                $calltype = switch ($true) {
+                    ($podcast_off -and $adsections_off -and $canvashome_off) { "'all'"; break }
+                    ($podcast_off -and $adsections_off) { "['podcast', 'section']"; break }
+                    ($podcast_off -and $canvashome_off) { "['podcast', 'canvas']"; break }
+                    ($adsections_off -and $canvashome_off) { "['section', 'canvas']"; break }
+                    $podcast_off { "'podcast'"; break }
+                    $adsections_off { "'section'"; break }
+                    $canvashome_off { "'canvas'"; break }
+                    default { $null }
+                }
+
+                if (!($calltype -eq "'canvas'" -and [version]$offline -le [version]"1.2.44.405")) {
+                    $section = $section -replace "sectionBlock\(data, ''\)", "sectionBlock(data, $calltype)"
+                    injection -p $xpui_spa_patch -f "aimods-helper" -n "sectionBlock.js" -c $section
+                }
+            }
+
+        }
+
+        # goofy History
+        if ($urlform_goofy -and $idbox_goofy) {
+
+            $goofy = $resources.Goofy
+
+            if ($goofy -ne $null) {
+
+                injection -p $xpui_spa_patch -f "aimods-helper" -n "goofyHistory.js" -c $goofy
+            }
+        }
+
+        # Static color for lyrics
+        if ($lyrics_stat -and $resources.LyricsRules -and $resources.LyricsColors) {
+            $rulesContent = $resources.LyricsRules
+            $colorsContent = $resources.LyricsColors
+
+            $colorsContent = $colorsContent -replace '{{past}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.pasttext)"
+            $colorsContent = $colorsContent -replace '{{current}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.current)"
+            $colorsContent = $colorsContent -replace '{{next}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.next)"
+            $colorsContent = $colorsContent -replace '{{hover}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.hover)"
+            $colorsContent = $colorsContent -replace '{{background}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.background)"
+            $colorsContent = $colorsContent -replace '{{musixmatch}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.maxmatch)"
+
+            injection -p $xpui_spa_patch -f "aimods-helper/lyrics-color" -n @("rules.css", "colors.css") -c @($rulesContent, $colorsContent) -i "rules.css"
+
+        }
+        extract -counts 'one' -method 'zip' -name 'home-v2.js' -helper 'HomeV2-js'
+        extract -counts 'one' -method 'zip' -name 'xpui-pip-mini-player.js' -helper 'Fixjs'
+        extract -counts 'one' -method 'zip' -name 'xpui.js' -helper 'VariousofXpui-js'
+
+        if ([version]$offline -ge [version]"1.1.85.884" -and [version]$offline -le [version]"1.2.57.463") {
+
+            if ([version]$offline -ge [version]"1.2.45.454") { $typefile = "xpui.js" }
+
+            else { $typefile = "xpui-routes-search.js" }
+
+            extract -counts 'one' -method 'zip' -name $typefile -helper "Fixjs"
+        }
+
+
+        if ($devtools -and [version]$offline -ge [version]"1.2.35.663") {
+            extract -counts 'one' -method 'zip' -name 'xpui-routes-desktop-settings.js' -helper 'Dev'
+        }
+
+        # Hide Collaborators icon
+        if (!($hide_col_icon_off) -and !($exp_spotify)) {
+            extract -counts 'one' -method 'zip' -name 'xpui-routes-playlist.js' -helper 'Collaborators'
+        }
+
+        # Add discriptions (xpui-desktop-modals.js)
+        extract -counts 'one' -method 'zip' -name 'xpui-desktop-modals.js' -helper 'Discriptions'
+
+        # Disable Sentry
+        if ( [version]$offline -le [version]"1.2.56.502" ) {
+            $fileName = 'vendor~xpui.js'
+
+        }
+        else { $fileName = 'xpui.js' }
+
+        extract -counts 'one' -method 'zip' -name $fileName -helper 'DisableSentry'
+
+        # Minification of all *.js
+        extract -counts 'more' -name '*.js' -helper 'MinJs'
+
+        # xpui.css
+        if (!($premium)) {
+            # Hide download block
+            if ([version]$offline -ge [version]"1.2.30.1135") {
+                $css += $webjson.others.downloadquality.add
+            }
+            # Hide download icon on different pages
+            $css += $webjson.others.downloadicon.add
+            # Hide submenu item "download"
+            $css += $webjson.others.submenudownload.add
+            # Hide very high quality streaming
+            if ([version]$offline -le [version]"1.2.29.605") {
+                $css += $webjson.others.veryhighstream.add
+            }
+        }
+        # block subfeeds
+        if ($calltype -match "all" -or $calltype -match "podcast") {
+            $css += $webjson.others.block_subfeeds.add
+        }
+        # scrollbar indent fixes
+        $css += $webjson.others.'fix-scrollbar'.add
+
+        if ($null -ne $css ) { extract -counts 'one' -method 'zip' -name 'xpui.css' -add $css }
+
+        # Old UI fix
+        extract -counts 'one' -method 'zip' -name 'xpui.css' -helper "FixCss"
+
+        # Remove RTL and minification of all *.css
+        extract -counts 'more' -name '*.css' -helper 'Cssmin'
+
+        # Licenses HTML minification
+
+        $licensesFileName = if ([version]$offline -ge [version]'1.2.93') { 'ui-licenses.html' } else { 'licenses.html' }
+        extract -counts 'one' -method 'zip' -name $licensesFileName -helper 'HtmlLicMin'
+        # blank.html minification
+        extract -counts 'one' -method 'zip' -name 'blank.html' -helper 'HtmlBlank'
+
+        if ($ru) {
+            # Additional translation of the ru.json file
+            extract -counts 'more' -name '*ru.json' -helper 'RuTranslate'
+        }
+        # Minification of all *.json
+        extract -counts 'more' -name '*.json' -helper 'MinJson'
+
+        if ($patched_by_aimods.StartsWith('var __webpack_modules__={')) {
+            # Skip snapshot creation in Spicetify
+            Get-ChildItem -LiteralPath $spotifyDirectory -Filter 'v8_context_snapshot*.bin' -File |
+                Rename-Item -NewName { 'V' + $_.Name.Substring(1) } -ErrorAction Stop
         }
     }
 
-    # Static color for lyrics
-    if ($lyrics_stat) {
-        $rulesContent = Get -Url (Get-Link -e "/css-helper/lyrics-color/rules.css")
-        $colorsContent = Get -Url (Get-Link -e "/css-helper/lyrics-color/colors.css")
-
-        $colorsContent = $colorsContent -replace '{{past}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.pasttext)"
-        $colorsContent = $colorsContent -replace '{{current}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.current)"
-        $colorsContent = $colorsContent -replace '{{next}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.next)"
-        $colorsContent = $colorsContent -replace '{{hover}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.hover)"
-        $colorsContent = $colorsContent -replace '{{background}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.background)"
-        $colorsContent = $colorsContent -replace '{{musixmatch}}', "$($webjson.others.themelyrics.theme.$lyrics_stat.maxmatch)"
-
-        injection -p $xpui_spa_patch -f "aimods-helper/lyrics-color" -n @("rules.css", "colors.css") -c @($rulesContent, $colorsContent) -i "rules.css"
-
-    }
-    extract -counts 'one' -method 'zip' -name 'home-v2.js' -helper 'HomeV2-js'
-    extract -counts 'one' -method 'zip' -name 'xpui.js' -helper 'VariousofXpui-js'
-    
-    if ([version]$offline -ge [version]"1.1.85.884" -and [version]$offline -le [version]"1.2.57.463") {
-        
-        if ([version]$offline -ge [version]"1.2.45.454") { $typefile = "xpui.js" }
-
-        else { $typefile = "xpui-routes-search.js" }
-
-        extract -counts 'one' -method 'zip' -name $typefile -helper "Fixjs"
-    }
-    
-
-    if ($devtools -and [version]$offline -ge [version]"1.2.35.663") {
-        extract -counts 'one' -method 'zip' -name 'xpui-routes-desktop-settings.js' -helper 'Dev' 
-    }
-
-    # Hide Collaborators icon
-    if (!($hide_col_icon_off) -and !($exp_spotify)) {
-        extract -counts 'one' -method 'zip' -name 'xpui-routes-playlist.js' -helper 'Collaborators'
-    }
-
-    # Add discriptions (xpui-desktop-modals.js)
-    extract -counts 'one' -method 'zip' -name 'xpui-desktop-modals.js' -helper 'Discriptions'
-
-    # Disable Sentry 
-    if ( [version]$offline -le [version]"1.2.56.502" ) {  
-        $fileName = 'vendor~xpui.js'
-
-    }
-    else { $fileName = 'xpui.js' }
-
-    extract -counts 'one' -method 'zip' -name $fileName -helper 'DisableSentry'
-
-    # Minification of all *.js
-    extract -counts 'more' -name '*.js' -helper 'MinJs'
-
-    # xpui.css
-    if (!($premium)) {
-        # Hide download block
-        if ([version]$offline -ge [version]"1.2.30.1135") {
-            $css += $webjson.others.downloadquality.add
-        }
-        # Hide download icon on different pages
-        $css += $webjson.others.downloadicon.add
-        # Hide submenu item "download"
-        $css += $webjson.others.submenudownload.add
-        # Hide very high quality streaming
-        if ([version]$offline -le [version]"1.2.29.605") {
-            $css += $webjson.others.veryhighstream.add
-        }
-    }
-    # block subfeeds
-    if ($calltype -match "all" -or $calltype -match "podcast") {
-        $css += $webjson.others.block_subfeeds.add
-    }
-    # scrollbar indent fixes
-    $css += $webjson.others.'fix-scrollbar'.add
-
-    if ($null -ne $css ) { extract -counts 'one' -method 'zip' -name 'xpui.css' -add $css }
-    
-    # Old UI fix
-    extract -counts 'one' -method 'zip' -name 'xpui.css' -helper "FixCss"
-
-    # Remove RTL and minification of all *.css
-    extract -counts 'more' -name '*.css' -helper 'Cssmin'
-    
-    # licenses.html minification
-
-    $licensesFileName = if ([version]$offline -ge [version]'1.2.93') { 'ui-licenses.html' } else { 'licenses.html' }
-    extract -counts 'one' -method 'zip' -name $licensesFileName -helper 'HtmlLicMin'
-    # blank.html minification
-    extract -counts 'one' -method 'zip' -name 'blank.html' -helper 'HtmlBlank'
-    
+    # Delete all files except "en" and "ru"
     if ($ru) {
-        # Additional translation of the ru.json file
-        extract -counts 'more' -name '*ru.json' -helper 'RuTranslate'
+        $patch_lang = "$spotifyDirectory\locales"
+        Remove-Item $patch_lang -Exclude *en*, *ru* -Recurse
     }
-    # Minification of all *.json
-    extract -counts 'more' -name '*.json' -helper 'MinJson'
-}
 
-# Delete all files except "en" and "ru"
-if ($ru) {
-    $patch_lang = "$spotifyDirectory\locales"
-    Remove-Item $patch_lang -Exclude *en*, *ru* -Recurse
-}
+    # Create a desktop shortcut
+    $ErrorActionPreference = 'SilentlyContinue'
 
-# Create a desktop shortcut
-$ErrorActionPreference = 'SilentlyContinue' 
+    if (!($no_shortcut)) {
+        try {
+            $desktop_folder = DesktopFolder
+            if (-not $desktop_folder) { throw 'Desktop folder was not found' }
+            $target = Join-Path $desktop_folder 'Spotify.lnk'
+            if (!(Test-Path -LiteralPath $target -ErrorAction Stop)) {
+                $WshShell = New-Object -ComObject WScript.Shell -ErrorAction Stop
+                $Shortcut = $WshShell.CreateShortcut($target)
+                $Shortcut.WorkingDirectory = $spotifyDirectory
+                $Shortcut.TargetPath = $spotifyExecutable
+                $Shortcut.Save()
+            }
+        }
+        catch {
+            Write-Warning ("Desktop shortcut creation failed: {0}" -f $_.Exception.Message) -WarningAction Continue
+        }
+    }
 
-if (!($no_shortcut)) {
-
-    $desktop_folder = DesktopFolder
-
-    If (!(Test-Path $desktop_folder\Spotify.lnk)) {
+    # Create shortcut in start menu
+    If (!(Test-Path $start_menu)) {
         $source = $spotifyExecutable
-        $target = "$desktop_folder\Spotify.lnk"
+        $target = $start_menu
         $WorkingDir = $spotifyDirectory
         $WshShell = New-Object -comObject WScript.Shell
         $Shortcut = $WshShell.CreateShortcut($target)
         $Shortcut.WorkingDirectory = $WorkingDir
         $Shortcut.TargetPath = $source
-        $Shortcut.Save()      
+        $Shortcut.Save()
     }
-}
 
-# Create shortcut in start menu
-If (!(Test-Path $start_menu)) {
-    $source = $spotifyExecutable
-    $target = $start_menu
-    $WorkingDir = $spotifyDirectory
-    $WshShell = New-Object -comObject WScript.Shell
-    $Shortcut = $WshShell.CreateShortcut($target)
-    $Shortcut.WorkingDirectory = $WorkingDir
-    $Shortcut.TargetPath = $source
-    $Shortcut.Save()      
-}
-
-$ANSI = [Text.Encoding]::GetEncoding(1251)
-$old = [IO.File]::ReadAllText($spotify_binary, $ANSI)
-
-$regex1 = $old -notmatch $webjson.others.binary.block_update.add
-$regex2 = $old -notmatch $webjson.others.binary.block_slots.add
-$regex3 = $old -notmatch $webjson.others.binary.block_slots_2.add
-$regex4 = $old -notmatch $webjson.others.binary.block_slots_3.add
-$regex5 = $old -notmatch $(
-    if ([version]$offline -gt [version]'1.2.73.474') { $webjson.others.binary.block_gabo2.add }
-    else { $webjson.others.binary.block_gabo.add }
-)
-
-if ($regex1 -and $regex2 -and $regex3 -and $regex4 -and $regex5) {
-
-    if (Test-Path -LiteralPath $spotify_binary_bak) { 
-        Remove-Item $spotify_binary_bak -Recurse -Force
-        Start-Sleep -Milliseconds 150
+    if (Test-BinaryBackupNeeded -Path $spotify_binary -Patches $webjson.others.binary -Version $offline) {
+        if (Test-Path -LiteralPath $spotify_binary_bak) {
+            Remove-Item $spotify_binary_bak -Recurse -Force
+            Start-Sleep -Milliseconds 150
+        }
+        copy-Item $spotify_binary $spotify_binary_bak
     }
-    copy-Item $spotify_binary $spotify_binary_bak
-}
 
-if (-not (Test-Path -LiteralPath $spotify_binary_bak)) {
-    $name_binary = [System.IO.Path]::GetFileName($spotify_binary_bak)
-    Write-Warning ("Backup copy {0} not found. Please reinstall Spotify and run SimpleSpotify again" -f $name_binary)
-    if (-not $no_pause) { Pause }
-    Exit
-}
+    if (-not (Test-Path -LiteralPath $spotify_binary_bak)) {
+        $name_binary = [System.IO.Path]::GetFileName($spotify_binary_bak)
+        Write-Warning ("Backup copy {0} not found. Please reinstall Spotify and run aimods again" -f $name_binary)
+        if (-not $no_pause) { Stop-ConsoleStage; Pause }
+        Exit
+    }
 
-# disable signature verification
-if ($spotify_binary_bak -eq $dll_bak) {
-    Reset-Dll-Sign -FilePath $spotifyDll
+    # disable signature verification
+    if ($spotify_binary_bak -eq $dll_bak) {
+        Reset-Dll-Sign -FilePath $spotifyDll
 
-    $files = @("Spotify.dll", "Spotify.exe", "chrome_elf.dll")
-    Remove-Signature-FromFiles $files
-}
+        $files = @("Spotify.dll", "Spotify.exe", "chrome_elf.dll")
+        Remove-Signature-FromFiles $files
+    }
 
-# binary patch
-extract -counts 'exe' -helper 'Binary'
+    # binary patch
+    extract -counts 'exe' -helper 'Binary'
 
-if ($spotify_binary_bak -eq $dll_bak -and !$premium -and [version]$offline -ge [version]'1.2.94') {
-    $null = Set-BlockSlotsBinaryPatch -FilePath $spotifyDll
-}
+    if ($spotify_binary_bak -eq $dll_bak -and !$premium -and [version]$offline -ge [version]'1.2.94') {
+        $null = Set-BlockSlotsBinaryPatch -FilePath $spotifyDll
+    }
 
-if ($spotify_binary_bak -eq $dll_bak -and !$premium -and [version]$offline -ge [version]'1.2.89') {
-    $null = Set-CrossfadeEnabledBinaryPatch -FilePath $spotifyDll
-}
+    if ($spotify_binary_bak -eq $dll_bak -and !$premium -and [version]$offline -ge [version]'1.2.89') {
+        $null = Set-CrossfadeEnabledBinaryPatch -FilePath $spotifyDll -TargetVersion ([version]$offline)
+    }
 
-# fix login for old versions
-if ([version]$offline -ge [version]"1.1.87.612" -and [version]$offline -le [version]"1.2.5.1006") {
-    $login_spa = Join-Path (Join-Path $spotifyDirectory 'Apps') 'login.spa'
-    Get -Url (Get-Link -e "/res/login.spa") -OutputPath $login_spa
-}
+    # fix login for old versions
+    if ([version]$offline -ge [version]"1.1.87.612" -and [version]$offline -le [version]"1.2.5.1006") {
+        $login_spa = Join-Path (Join-Path $spotifyDirectory 'Apps') 'login.spa'
+        [IO.File]::WriteAllBytes($login_spa, $resources.Login)
+    }
 
-# Disable Startup client
-if ($DisableStartup) {
-    $prefsPath = Join-Path $spotifyDirectory 'prefs'
-    $keyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-    $keyName = "Spotify"
+    # Disable Startup client
+    if ($DisableStartup) {
+        $prefsPath = Join-Path $spotifyDirectory 'prefs'
+        $keyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+        $keyName = "Spotify"
 
-    # delete key in registry
-    if (Get-ItemProperty -Path $keyPath -Name $keyName -ErrorAction SilentlyContinue) {
-        Remove-ItemProperty -Path $keyPath -Name $keyName -Force
-    } 
+        # delete key in registry
+        if (Get-ItemProperty -Path $keyPath -Name $keyName -ErrorAction SilentlyContinue) {
+            Remove-ItemProperty -Path $keyPath -Name $keyName -Force
+        }
 
-    # create new prefs
-    if (-not (Test-Path $prefsPath)) {
-        $content = @"
+        # create new prefs
+        if (-not (Test-Path $prefsPath)) {
+            $content = @"
 app.autostart-configured=true
 app.autostart-mode="off"
 "@
-        [System.IO.File]::WriteAllLines($prefsPath, $content, [System.Text.UTF8Encoding]::new($false))
-    }
-    
-    # update prefs
-    else {
-        $content = [System.IO.File]::ReadAllText($prefsPath)
-        if (-not $content.EndsWith("`n")) {
-            $content += "`n"
+            [System.IO.File]::WriteAllLines($prefsPath, $content, [System.Text.UTF8Encoding]::new($false))
         }
-        $content += 'app.autostart-mode="off"'
-        [System.IO.File]::WriteAllText($prefsPath, $content, [System.Text.UTF8Encoding]::new($false))
-    }
 
+        # update prefs
+        else {
+            $content = [System.IO.File]::ReadAllText($prefsPath)
+            if (-not $content.EndsWith("`n")) {
+                $content += "`n"
+            }
+            $content += 'app.autostart-mode="off"'
+            [System.IO.File]::WriteAllText($prefsPath, $content, [System.Text.UTF8Encoding]::new($false))
+        }
+
+    }
+}
+finally {
+    Stop-ConsoleStage
 }
 
 # Start Spotify
 if ($start_spoti) { Start-Process -WorkingDirectory $spotifyDirectory -FilePath $spotifyExecutable }
 
 Write-Host ($lang).InstallComplete`n -ForegroundColor Green
-Write-Host "Team AIMODS" -ForegroundColor Green
+Write-Host "Team aimods" -ForegroundColor Green
