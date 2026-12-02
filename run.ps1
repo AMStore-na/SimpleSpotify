@@ -3147,7 +3147,7 @@ public static class BinaryScannerV5 {
         throw "BinaryScanner initialization failed: $compilerError"
     }
 
-    if (-not ([System.Management.Automation.PSTypeName]'BinaryScannerV3').Type) {
+    if (-not ([System.Management.Automation.PSTypeName]'BinaryScannerV5').Type) {
         throw "BinaryScanner initialization failed: Type was not loaded"
     }
 }
