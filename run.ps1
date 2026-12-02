@@ -16,7 +16,7 @@ param
     [ValidateSet('curl', 'webclient')]
     [string]$download_method,
 
-    [Parameter(HelpMessage = "Change recommended Spotify version. Example: 1.2.85.519.g549a528b.")]
+    [Parameter(HelpMessage = "Change recommended Spotify version. Example: 1.2.88 or 1.2.88.485.g1012a6e0.")]
     [Alias("v")]
     [string]$version,
 
@@ -192,8 +192,11 @@ function Format-LanguageCode {
     return $returnCode 
 }
 
-$spotifyDirectory = Join-Path $env:APPDATA 'Spotify'
+$spotifyRoamingDirectory = Join-Path $env:APPDATA 'Spotify'
+$spotifyDirectory = $spotifyRoamingDirectory
 $spotifyDirectory2 = Join-Path $env:LOCALAPPDATA 'Spotify'
+
+# Использовать кастомный путь если указан параметр -SpotifyPath
 if ($SpotifyPath) {
     $spotifyDirectory = $SpotifyPath
 }
@@ -206,9 +209,13 @@ $dll_bak = Join-Path $spotifyDirectory 'Spotify.dll.bak'
 $chrome_elf_bak = Join-Path $spotifyDirectory 'chrome_elf.dll.bak'
 $spotifyUninstall = Join-Path ([System.IO.Path]::GetTempPath()) 'SpotifyUninstall.exe'
 $start_menu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Spotify.lnk'
+$xpui_spa_patch = Join-Path (Join-Path $spotifyDirectory 'Apps') 'xpui.spa'
 
 $upgrade_client = $false
 $downgrading = $false
+$uninstallSpotify = $false
+$uninstallStoreSpotify = $false
+$installedVersion = $null
 $ru = $false
 $podcast_off = $false
 $css = $null
@@ -465,7 +472,7 @@ function Get-Link {
 function CallLang($clg) {
 
     $ProgressPreference = 'SilentlyContinue'
-    
+
     try {
         $response = (iwr -Uri (Get-Link -e "/scripts/installer-lang/$clg.ps1") -UseBasicParsing).Content
         if ($mirror) { $response = [System.Text.Encoding]::UTF8.GetString($response) }
@@ -473,7 +480,7 @@ function CallLang($clg) {
     }
     catch {
         Write-Host "Error loading $clg language"
-        Pause
+        if (-not $no_pause) { Pause }
         Exit
     }
 }
@@ -653,10 +660,11 @@ function Resolve-SpotifyInstallerVersionFromManifest {
 $spotifyDownloadBaseUrl = "https://loadspot.amd64fox1.workers.dev/download"
 $spotifyTemporaryDownloadBaseUrl = "https://loadspot.amd64fox1.workers.dev/temporary-download"
 $spotifyTemporaryDownloadVersion = "1.2.86.502.g8cd7fb22"
-$spotifyVersionsManifestUrl = "https://raw.githubusercontent.com/LoaderSpot/table/refs/heads/main/table/versions.json"
+$spotifyTemporaryDownloadVersion = "1.2.86.502.g8cd7fb22"
+$spotifyVersionsManifestUrl = Get-Link -e "/table/versions.json" -Owner "LoaderSpot" -Repository "table"
 $systemArchitecture = Get-SystemArchitecture
 
-$match_v = "^(?<version>\d+\.\d+\.\d+(?:\.\d+(?:\.g[0-9a-f]{8})?)?)(?:-\d+)?$"
+$match_v = "^(?<version>\d+\.\d+\.\d+(?:\.\d+(?:\.g[0-9a-f]+)?)?)(?:-\d+)?$"
 $versionIsSupported = $false
 if ($version) {
     if ($version -match $match_v) {
